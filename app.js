@@ -1,5 +1,5 @@
 /* ==========================================================================
-   부부 여행 기록 — app.js
+   도윤이 가족 여행 기록 — app.js
    바닐라 JS + Leaflet 1.9.4. 빌드 도구 없음.
 
    섹션 구성
@@ -49,7 +49,17 @@
   var KR_PATH = 'data/kr-sgg.json';
   var WORLD_PATH = 'data/world.json';
 
+  // 베이스 레이어: OpenFreeMap 벡터 타일(한국어 라벨) → 실패 시 OSM 래스터
+  var OFM_STYLE_URL = 'https://tiles.openfreemap.org/styles/bright';
+  var OSM_RASTER_URL = 'https://tile.openstreetmap.org/{z}/{x}/{y}.png';
+  var VECTOR_ATTRIBUTION = '지도 © <a href="https://openfreemap.org/">OpenFreeMap</a>' +
+    ' · 타일 데이터 © <a href="https://openmaptiles.org/">OpenMapTiles</a>' +
+    ' · © <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> 기여자';
+  var RASTER_ATTRIBUTION = '지도 데이터 © <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> 기여자';
+  var LEAFLET_PREFIX = '<a href="https://leafletjs.com/" title="Leaflet 지도 라이브러리">리플릿</a>';
+
   var PIN_ZOOM = 9;              // 이 줌 이상에서 개별 핀 표시
+  var KR_DETAIL_ZOOM = 6;        // 세계 모드에서 이 줌 이상이면 한국을 시군구로 그린다
   var RATING_BREAKS = [2, 3, 4, 4.5]; // 평균 별점 5단계 경계
   var CHORO_COLORS = ['#dfe6e2', '#b9cfc8', '#8fb6b1', '#5f9699', '#2f6f7c'];
   var KR_VIEW = { center: [36.4, 127.9], zoom: 7 };
@@ -253,8 +263,11 @@
     krLabelByKey: {},
     countryNameByIso: {},
     filters: { q: '', kinds: [], minRating: 0, year: '', by: '' },
-    regionFilter: null,         // kr: key / world: iso
+    regionFilter: null,         // 선택된 지역 값 (시군구 key 또는 국가 iso)
+    regionFilterKind: null,     // 'sgg' | 'country' — regionFilter 가 무엇인지
     regionSort: 'rating',
+    krBBox: null,               // 시군구 전체를 감싸는 [minLng, minLat, maxLng, maxLat]
+    krDetail: false,            // 세계 모드에서 한국을 시군구로 그리는 중인지
     picking: false,
     editingId: null,
     pendingLocation: null,
@@ -262,8 +275,11 @@
   };
 
   var map = null;
+  var baseLayer = null;         // 벡터 또는 래스터 베이스 레이어 (하나만)
   var krLayer = null;
   var worldLayer = null;
+  var krCountryLayers = [];     // worldLayer 안의 대한민국 폴리곤 서브레이어
+  var krBoundsCache = null;
   var pinLayer = null;
   var cityLayer = null;
   var legendControl = null;
@@ -385,6 +401,12 @@
     return allPlaces();
   }
 
+  /** regionFilter 가 시군구 key 인지 국가 iso 인지. */
+  function regionFilterKind() {
+    if (state.regionFilterKind) return state.regionFilterKind;
+    return state.mode === 'kr' ? 'sgg' : 'country';
+  }
+
   function matchesFilters(place) {
     var f = state.filters;
     if (f.kinds.length && f.kinds.indexOf(place.kind) < 0) return false;
@@ -397,7 +419,7 @@
       if (hay.indexOf(needle) < 0) return false;
     }
     if (state.regionFilter) {
-      var target = state.mode === 'kr' ? place.regionKey : place.country;
+      var target = regionFilterKind() === 'sgg' ? place.regionKey : place.country;
       if (target !== state.regionFilter) return false;
     }
     return true;
@@ -516,13 +538,14 @@
      ====================================================================== */
 
   function initMap() {
-    map = L.map('map', { zoomControl: true, minZoom: 2, maxZoom: 18 })
+    map = L.map('map', { zoomControl: false, minZoom: 2, maxZoom: 18 })
       .setView(KR_VIEW.center, KR_VIEW.zoom);
 
-    L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
-      maxZoom: 19,
-      attribution: '지도 데이터 © <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> 기여자'
-    }).addTo(map);
+    // 줌 버튼 title/aria-label 을 한국어로 두려면 컨트롤을 직접 만들어야 한다.
+    L.control.zoom({ zoomInTitle: '확대', zoomOutTitle: '축소' }).addTo(map);
+    if (map.attributionControl) map.attributionControl.setPrefix(LEAFLET_PREFIX);
+
+    setupBaseLayer();
 
     pinLayer = L.layerGroup().addTo(map);
     cityLayer = L.layerGroup();
@@ -537,11 +560,83 @@
       onEachFeature: bindWorldFeature
     });
 
+    krCountryLayers = [];
+    worldLayer.eachLayer(function (layer) {
+      var props = layer.feature && layer.feature.properties;
+      if (props && props.iso === 'KR') krCountryLayers.push(layer);
+    });
+
     addLegend();
 
     map.on('click', onMapClick);
-    map.on('moveend zoomend', debounce(renderMarkers, 120));
+    map.on('moveend zoomend', debounce(function () {
+      updateKrDetail();
+      renderMarkers();
+    }, 120));
     applyMode();
+    updateKrDetail();
+  }
+
+  /** maplibre-gl 과 Leaflet 플러그인이 모두 떠 있는지. */
+  function canUseVectorBase() {
+    return !!(window.maplibregl && typeof L.maplibreGL === 'function');
+  }
+
+  /** 라벨용 text-field 식. name:ko → name:latin → name 순으로 고른다. */
+  function koreanTextField() {
+    return ['coalesce', ['get', 'name:ko'], ['get', 'name:latin'], ['get', 'name']];
+  }
+
+  /**
+   * OpenFreeMap bright 스타일을 런타임에 받아 라벨만 한국어 우선으로 바꾼다.
+   * 스타일 JSON은 저장소에 두지 않는다.
+   */
+  async function fetchKoreanStyle() {
+    var style = await fetchJson(OFM_STYLE_URL);
+    if (!style || !Array.isArray(style.layers)) throw new Error('스타일 형식이 올바르지 않습니다.');
+    var patched = 0;
+    style.layers.forEach(function (layer) {
+      if (layer.type !== 'symbol') return;
+      if (!layer.layout || !layer.layout['text-field']) return;
+      layer.layout['text-field'] = koreanTextField();
+      patched++;
+    });
+    if (!patched) throw new Error('라벨(symbol) 레이어를 찾지 못했습니다.');
+    return style;
+  }
+
+  /** 베이스 레이어 장착. 벡터가 안 되면 조용히 OSM 래스터로 되돌린다. */
+  function setupBaseLayer() {
+    if (!canUseVectorBase()) {
+      useRasterBase('maplibre-gl 또는 maplibre-gl-leaflet 을 불러오지 못했습니다.');
+      return;
+    }
+    fetchKoreanStyle().then(function (style) {
+      if (!map || baseLayer) return;
+      try {
+        baseLayer = L.maplibreGL({
+          style: style,
+          // 플러그인이 maplibre 쪽 영문 attribution 을 가져오지 않도록 직접 지정한다.
+          attributionControl: { customAttribution: VECTOR_ATTRIBUTION }
+        }).addTo(map);
+      } catch (err) {
+        baseLayer = null;
+        useRasterBase('벡터 레이어 초기화 실패: ' + err.message);
+      }
+    }, function (err) {
+      useRasterBase('스타일을 받지 못했습니다: ' + err.message);
+    });
+  }
+
+  function useRasterBase(reason) {
+    if (!map || baseLayer) return;
+    if (window.console && window.console.warn) {
+      window.console.warn('[지도] OSM 래스터 타일로 대체합니다 — ' + reason);
+    }
+    baseLayer = L.tileLayer(OSM_RASTER_URL, {
+      maxZoom: 19,
+      attribution: RASTER_ATTRIBUTION
+    }).addTo(map);
   }
 
   function krFeatureStyle(feature) {
@@ -570,7 +665,7 @@
     });
     layer.on('click', function (event) {
       if (handlePickIfActive(event)) return;
-      selectRegion(key);
+      selectRegion(key, 'sgg');
     });
   }
 
@@ -582,7 +677,7 @@
     });
     layer.on('click', function (event) {
       if (handlePickIfActive(event)) return;
-      if (iso && iso !== '-99') selectRegion(iso);
+      if (iso && iso !== '-99') selectRegion(iso, 'country');
     });
   }
 
@@ -619,6 +714,8 @@
 
   /** 모드 전환: 경계 레이어 교체 + 뷰 이동. */
   function applyMode() {
+    state.krDetail = false;
+    restoreKrCountryLayers();
     if (state.mode === 'kr') {
       if (map.hasLayer(worldLayer)) map.removeLayer(worldLayer);
       if (map.hasLayer(cityLayer)) map.removeLayer(cityLayer);
@@ -629,6 +726,55 @@
       if (!map.hasLayer(worldLayer)) worldLayer.addTo(map);
       if (!map.hasLayer(cityLayer)) cityLayer.addTo(map);
       worldLayer.bringToBack();
+    }
+  }
+
+  /** 시군구 전체를 감싸는 LatLngBounds (한 번만 만든다). */
+  function krLatLngBounds() {
+    if (!state.krBBox) return null;
+    if (!krBoundsCache) {
+      krBoundsCache = L.latLngBounds(
+        [state.krBBox[1], state.krBBox[0]],
+        [state.krBBox[3], state.krBBox[2]]
+      );
+    }
+    return krBoundsCache;
+  }
+
+  /** worldLayer 에서 빼 둔 대한민국 폴리곤을 되돌린다. */
+  function restoreKrCountryLayers() {
+    if (!worldLayer) return;
+    var restored = false;
+    krCountryLayers.forEach(function (layer) {
+      if (!worldLayer.hasLayer(layer)) {
+        worldLayer.addLayer(layer);
+        restored = true;
+      }
+    });
+    if (restored) worldLayer.setStyle(worldFeatureStyle);
+  }
+
+  /**
+   * 세계 모드에서 한국을 국가 폴리곤 ↔ 시군구 코로플레스로 토글한다.
+   * 레이어는 미리 만들어 둔 것을 add/remove 만 한다.
+   */
+  function updateKrDetail() {
+    if (!map || !krLayer || !worldLayer) return;
+    var bounds = krLatLngBounds();
+    var want = state.mode === 'world' &&
+      map.getZoom() >= KR_DETAIL_ZOOM &&
+      !!bounds && map.getBounds().intersects(bounds);
+    if (want === state.krDetail) return;
+    state.krDetail = want;
+    if (want) {
+      krCountryLayers.forEach(function (layer) {
+        if (worldLayer.hasLayer(layer)) worldLayer.removeLayer(layer);
+      });
+      if (!map.hasLayer(krLayer)) krLayer.addTo(map);
+      krLayer.bringToFront();
+    } else {
+      if (map.hasLayer(krLayer)) map.removeLayer(krLayer);
+      restoreKrCountryLayers();
     }
   }
 
@@ -726,7 +872,11 @@
     if (state.mode !== 'world') return;
     if (map.getZoom() >= PIN_ZOOM) return;
 
-    var groups = groupBy(filteredPlaces(), function (p) { return p.country + '|' + cityKeyOf(p); });
+    // 시군구 코로플레스를 그리는 동안은 국내 기록을 도시 마커로 뭉쳐 보여주지 않는다.
+    var source = filteredPlaces().filter(function (p) {
+      return !(state.krDetail && p.scope === 'kr');
+    });
+    var groups = groupBy(source, function (p) { return p.country + '|' + cityKeyOf(p); });
     Object.keys(groups).forEach(function (groupKey) {
       var places = groups[groupKey];
       var latSum = 0, lngSum = 0;
@@ -775,24 +925,29 @@
   }
 
   /** 지역 클릭/카드 클릭 공통: 필터 지정 + 지도 확대 + 장소 탭으로. */
-  function selectRegion(regionKey) {
+  function selectRegion(regionKey, kind) {
     state.regionFilter = regionKey;
+    state.regionFilterKind = kind || (state.mode === 'kr' ? 'sgg' : 'country');
     setTab('places');
-    zoomToRegion(regionKey);
+    zoomToRegion(regionKey, state.regionFilterKind);
     refreshAll();
   }
 
-  function zoomToRegion(regionKey) {
+  function zoomToRegion(regionKey, kind) {
+    var useSgg = (kind || (state.mode === 'kr' ? 'sgg' : 'country')) === 'sgg';
     var target = null;
-    var layerGroup = state.mode === 'kr' ? krLayer : worldLayer;
-    if (!layerGroup) return;
-    layerGroup.eachLayer(function (layer) {
-      var props = layer.feature.properties;
-      var match = state.mode === 'kr' ? props.key === regionKey : props.iso === regionKey;
+    function consider(layer) {
+      var props = layer.feature && layer.feature.properties;
+      if (!props) return;
+      var match = useSgg ? props.key === regionKey : props.iso === regionKey;
       if (!match) return;
       var bounds = layer.getBounds();
       target = target ? target.extend(bounds) : L.latLngBounds(bounds.getSouthWest(), bounds.getNorthEast());
-    });
+    }
+    var layerGroup = useSgg ? krLayer : worldLayer;
+    if (layerGroup) layerGroup.eachLayer(consider);
+    // 시군구를 그리는 동안 대한민국 폴리곤은 worldLayer 에서 빠져 있다.
+    if (!useSgg) krCountryLayers.forEach(consider);
     if (target) map.fitBounds(target, { padding: [24, 24], maxZoom: 12 });
   }
 
@@ -870,7 +1025,7 @@
         return;
       }
       sortRegionEntries(entries).forEach(function (entry) {
-        list.appendChild(regionCard(entry.name, entry.stats, function () { selectRegion(entry.name); }));
+        list.appendChild(regionCard(entry.name, entry.stats, function () { selectRegion(entry.name, 'sgg'); }));
       });
       return;
     }
@@ -885,7 +1040,7 @@
       return;
     }
     sortRegionEntries(countryEntries).forEach(function (entry) {
-      var item = regionCard(entry.name, entry.stats, function () { selectRegion(entry.iso); });
+      var item = regionCard(entry.name, entry.stats, function () { selectRegion(entry.iso, 'country'); });
       var group = create('div', 'card__group');
       var cities = entry.stats.cities;
       Object.keys(cities).sort(function (a, b) { return cities[b].length - cities[a].length; })
@@ -964,7 +1119,7 @@
       return;
     }
     box.hidden = false;
-    var label = state.mode === 'kr' ? state.regionFilter : countryLabel(state.regionFilter);
+    var label = regionFilterKind() === 'sgg' ? state.regionFilter : countryLabel(state.regionFilter);
     el('region-filter-label').textContent = label + ' 만 보기';
   }
 
@@ -1010,6 +1165,7 @@
   function resetFilters() {
     state.filters = { q: '', kinds: [], minRating: 0, year: '', by: '' };
     state.regionFilter = null;
+    state.regionFilterKind = null;
     el('f-q').value = '';
     el('f-rating').value = '0';
     el('f-by').value = '';
@@ -1619,6 +1775,7 @@
     if (!map || state.mode === mode) return;
     state.mode = mode;
     state.regionFilter = null;
+    state.regionFilterKind = null;
     Array.prototype.forEach.call(document.querySelectorAll('.mode-btn'), function (btn) {
       var on = btn.dataset.mode === mode;
       btn.classList.toggle('is-active', on);
@@ -1630,6 +1787,7 @@
     applyMode();
     var view = mode === 'kr' ? KR_VIEW : WORLD_VIEW;
     map.setView(view.center, view.zoom);
+    updateKrDetail();
     refreshAll();
   }
 
@@ -1677,6 +1835,7 @@
     el('f-reset').addEventListener('click', resetFilters);
     el('region-filter-clear').addEventListener('click', function () {
       state.regionFilter = null;
+      state.regionFilterKind = null;
       refreshAll();
     });
     el('region-sort').addEventListener('change', function (event) {
@@ -1731,6 +1890,18 @@
     });
     state.krRegionTotal = Object.keys(keys).length;
     state.krIndex = buildGeoIndex(state.kr.features);
+
+    // 시군구 전체 bbox (세계 모드에서 화면이 한국에 걸치는지 판정용)
+    var box = null;
+    state.krIndex.forEach(function (entry) {
+      if (!box) { box = entry.bbox.slice(); return; }
+      if (entry.bbox[0] < box[0]) box[0] = entry.bbox[0];
+      if (entry.bbox[1] < box[1]) box[1] = entry.bbox[1];
+      if (entry.bbox[2] > box[2]) box[2] = entry.bbox[2];
+      if (entry.bbox[3] > box[3]) box[3] = entry.bbox[3];
+    });
+    state.krBBox = box;
+    krBoundsCache = null;
 
     state.world.features.forEach(function (feature) {
       var props = feature.properties;

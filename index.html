@@ -3,14 +3,15 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>부부 여행 기록</title>
+<title>도윤이 가족 여행 기록</title>
 <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<link rel="stylesheet" href="https://unpkg.com/maplibre-gl@5.24.1/dist/maplibre-gl.css">
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
 
 <header class="topbar">
-  <h1 class="topbar__title">부부 여행 기록</h1>
+  <h1 class="topbar__title">도윤이 가족 여행 기록</h1>
   <div class="modes" role="group" aria-label="지도 모드">
     <button type="button" class="mode-btn is-active" data-mode="kr" aria-pressed="true">국내</button>
     <button type="button" class="mode-btn" data-mode="world" aria-pressed="false">세계</button>
@@ -233,10 +234,13 @@
 
 <footer class="footer">
   <span>경계 데이터: 통계청 2018 시군구 · Natural Earth 50m</span>
-  <span>지도 타일: © OpenStreetMap 기여자</span>
+  <span>지도: © OpenFreeMap · 타일 데이터 © OpenMapTiles · © OpenStreetMap 기여자</span>
 </footer>
 
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<!-- 베이스 레이어용 벡터 타일(한국어 라벨). 로드 실패 시 app.js 가 OSM 래스터로 되돌린다. -->
+<script src="https://unpkg.com/maplibre-gl@5.24.1/dist/maplibre-gl.js"></script>
+<script src="https://unpkg.com/@maplibre/maplibre-gl-leaflet@0.1.4/leaflet-maplibre-gl.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

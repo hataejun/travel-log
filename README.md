@@ -1,7 +1,8 @@
-# 부부 여행 기록
+# 도윤이 가족 여행 기록
 
 다녀온 여행지를 지도에 남기고 별점을 매기는 정적 웹앱입니다.
 빌드 도구·번들러·프레임워크 없이 **바닐라 JS + [Leaflet](https://leafletjs.com) 1.9.4**(unpkg CDN)로만 만들었고,
+베이스 지도는 **[OpenFreeMap](https://openfreemap.org/) 벡터 타일 + 한국어 라벨**(maplibre-gl)을 씁니다.
 GitHub Pages에 그대로 올려 폰·PC 브라우저에서 쓸 수 있습니다.
 
 기록은 저장소 안의 `data/places.json` 파일 한 개에 모입니다.
@@ -11,6 +12,9 @@ GitHub Pages에 그대로 올려 폰·PC 브라우저에서 쓸 수 있습니다
 
 - **국내 모드** — 시군구 경계를 평균 별점에 따라 5단계로 색칠(코로플레스). 지역 위에 올리면 장소 수·평균 별점이 뜨고, 누르면 그 지역만 추려 보여 줍니다.
 - **세계 모드** — 방문한 국가만 색칠하고, 도시 단위로 묶은 원형 마커에 장소 수를 표시합니다.
+  줌 6 이상에서 화면이 한국에 걸치면 대한민국 국가 폴리곤 대신 **시군구 코로플레스**로 바뀌고(툴팁·클릭 필터는 국내 모드와 동일),
+  줌아웃하면 다시 국가 단위로 돌아갑니다. 이때 국내 기록은 도시 마커로 뭉치지 않습니다.
+- **한국어 지도** — 베이스 지도의 지명 라벨은 `name:ko` → `name:latin` → `name` 순으로 고릅니다.
 - **장소 핀** — 줌 레벨 9 이상에서 유형별(식당·카페·숙소·관광지·상점·기타) 핀이 뜹니다. 화면에 보이는 범위 + 필터에 맞는 것만 그려서 기록이 많아져도 느려지지 않습니다.
 - **기록 추가** — `+ 장소 추가` 를 누르고 지도를 클릭하면, 클릭한 좌표가 어느 시군구·어느 국가 안에 있는지 자동으로 판정해 폼을 띄웁니다(외부 라이브러리 없이 ray casting으로 직접 계산. MultiPolygon과 구멍(hole)도 처리).
 - **목록과 필터** — 지역 탭 / 장소 탭, 유형 복수 선택, 최소 별점, 방문 연도, 평가자, 이름 검색.
@@ -124,9 +128,21 @@ python3 -m http.server 4179
 | --- | --- | --- |
 | 시군구 경계 | 통계청 2018 시군구 경계 | 공공데이터 — 출처 표시 |
 | 국가 경계 | [Natural Earth](https://www.naturalearthdata.com/) 50m Admin 0 Countries | 퍼블릭 도메인 |
-| 지도 타일 | [OpenStreetMap](https://www.openstreetmap.org/copyright) 표준 타일 | © OpenStreetMap 기여자, [ODbL](https://opendatacommons.org/licenses/odbl/) |
+| 지도 타일(기본) | [OpenFreeMap](https://openfreemap.org/) `bright` 스타일 + [OpenMapTiles](https://openmaptiles.org/) 스키마 | © OpenStreetMap 기여자, [ODbL](https://opendatacommons.org/licenses/odbl/) |
+| 지도 타일(폴백) | [OpenStreetMap](https://www.openstreetmap.org/copyright) 표준 래스터 타일 | 벡터 타일을 못 쓸 때만 사용 |
 | 역지오코딩 | [Nominatim](https://nominatim.openstreetmap.org/) | 세계 모드 도시명 **자동 채우기 버튼을 눌렀을 때만** 1회 호출 |
 | 지도 라이브러리 | Leaflet 1.9.4 (unpkg CDN) | BSD-2-Clause |
+| 벡터 타일 렌더러 | maplibre-gl 5.24.1 + @maplibre/maplibre-gl-leaflet 0.1.4 (unpkg CDN) | BSD-3-Clause / ISC |
+
+### 베이스 지도를 한국어로 만드는 방법
+
+`https://tiles.openfreemap.org/styles/bright` 스타일 JSON을 **런타임에 fetch** 해서,
+`type: "symbol"` 이면서 `layout["text-field"]` 가 있는 레이어(23개)의 `text-field` 를
+`["coalesce", ["get","name:ko"], ["get","name:latin"], ["get","name"]]` 로 바꿔 `L.maplibreGL({ style })` 에 넘깁니다.
+스타일 파일은 저장소에 두지 않습니다.
+
+maplibre 스크립트가 없거나 스타일을 받지 못하면 **기존 OSM 래스터 타일로 조용히 되돌아갑니다**
+(콘솔에 한 줄 경고만 남기고, 지도·코로플레스·핀은 그대로 동작).
 
 OSM 타일과 Nominatim은 [이용 정책](https://operations.osmfoundation.org/policies/)이 있는 무료 공용 서비스입니다.
 개인용 기록 앱 수준의 호출량에서는 문제없지만, 자동 호출은 하지 않도록 만들어 두었습니다.
