@@ -2,245 +2,207 @@
 <html lang="ko">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#ffffff">
 <title>도윤이 가족 여행 기록</title>
-<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
-<link rel="stylesheet" href="https://unpkg.com/maplibre-gl@5.24.1/dist/maplibre-gl.css">
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+      integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="">
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
 
 <header class="topbar">
   <h1 class="topbar__title">도윤이 가족 여행 기록</h1>
-  <div class="modes" role="group" aria-label="지도 모드">
-    <button type="button" class="mode-btn is-active" data-mode="kr" aria-pressed="true">국내</button>
-    <button type="button" class="mode-btn" data-mode="world" aria-pressed="false">세계</button>
-  </div>
   <div class="topbar__actions">
-    <button type="button" id="btn-add" class="btn btn--primary">+ 장소 추가</button>
+    <button type="button" id="btn-refresh" class="btn">새로고침</button>
     <button type="button" id="btn-settings" class="btn">설정</button>
   </div>
 </header>
 
-<div id="alerts" class="alerts" aria-live="polite"></div>
+<div id="banner" class="banner" role="status" hidden>
+  <span id="banner-text"></span>
+  <button type="button" id="banner-action" class="btn btn--small"></button>
+</div>
 
-<section class="stats" aria-label="기록 통계">
-  <div class="stat"><span class="stat__label">방문 시군구</span><strong class="stat__value" id="stat-regions">-</strong></div>
-  <div class="stat"><span class="stat__label">방문 국가</span><strong class="stat__value" id="stat-countries">-</strong></div>
-  <div class="stat"><span class="stat__label">기록한 장소</span><strong class="stat__value" id="stat-places">-</strong></div>
-  <div class="stat"><span class="stat__label">평균 별점</span><strong class="stat__value" id="stat-rating">-</strong></div>
-</section>
+<main class="layout">
+  <section class="map-wrap" aria-label="여행 지도">
+    <div id="map"></div>
 
-<main class="layout" id="layout">
-  <div class="map-wrap">
-    <div id="map" role="application" aria-label="여행 지도"></div>
-    <div id="pick-banner" class="pick-banner" hidden>
-      <span>지도에서 장소 위치를 클릭하세요.</span>
-      <button type="button" class="btn btn--small" id="pick-cancel">취소</button>
-    </div>
-    <p id="map-hint" class="map-hint"></p>
-  </div>
-
-  <button type="button" id="panel-toggle" class="panel-toggle" aria-expanded="true" aria-controls="panel">목록 접기</button>
-
-  <aside class="panel" id="panel">
-    <div class="tabs" role="tablist">
-      <button type="button" class="tab is-active" role="tab" data-tab="regions" aria-selected="true">지역</button>
-      <button type="button" class="tab" role="tab" data-tab="places" aria-selected="false">장소</button>
+    <div class="modes" role="group" aria-label="지도 종류">
+      <button type="button" class="mode-btn is-active" data-mode="kr" aria-pressed="true">국내</button>
+      <button type="button" class="mode-btn" data-mode="world" aria-pressed="false">세계</button>
     </div>
 
-    <div class="filters">
-      <input type="search" id="f-q" class="input" placeholder="이름 검색" aria-label="이름 검색">
-      <div class="filters__row">
-        <label class="field">
-          <span class="field__label">최소 별점</span>
-          <select id="f-rating" class="input">
-            <option value="0">전체</option>
-            <option value="3">3.0 이상</option>
-            <option value="3.5">3.5 이상</option>
-            <option value="4">4.0 이상</option>
-            <option value="4.5">4.5 이상</option>
+    <div id="hover-pill" class="hover-pill" hidden></div>
+
+    <div class="legend" aria-label="지도 색 범례">
+      <span class="legend__item"><i class="legend__swatch legend__swatch--none"></i>미방문</span>
+      <span class="legend__item">
+        평균 별점 <span class="legend__num">1</span>
+        <span id="legend-ramp" class="legend__ramp"></span>
+        <span class="legend__num">5</span>
+      </span>
+    </div>
+  </section>
+
+  <aside class="panel" id="panel" aria-label="여행 기록">
+
+    <div id="view-home">
+      <dl class="stats">
+        <div class="stat stat--wide">
+          <dt>방문 시군구</dt>
+          <dd><strong id="stat-kr">0</strong> / <span id="stat-kr-total">-</span></dd>
+          <div class="progress" aria-hidden="true"><div id="stat-kr-bar" class="progress__bar"></div></div>
+        </div>
+        <div class="stat"><dt>방문 국가</dt><dd><strong id="stat-world">0</strong></dd></div>
+        <div class="stat"><dt>방문 기록</dt><dd><strong id="stat-visits">0</strong></dd></div>
+        <div class="stat"><dt>장소</dt><dd><strong id="stat-places">0</strong></dd></div>
+      </dl>
+
+      <div class="search">
+        <label class="field__label" for="search-input">지역 검색</label>
+        <input type="search" id="search-input" class="input" placeholder="예: 제천, 수원, 일본"
+               autocomplete="off" autocorrect="off" spellcheck="false" enterkeyhint="search">
+        <ul id="search-results" class="search__results" hidden></ul>
+      </div>
+
+      <div class="section-head">
+        <h2 id="list-title" class="section-title">다녀온 지역</h2>
+        <label class="sort">
+          <span class="visually-hidden">정렬</span>
+          <select id="sort-select" class="input input--compact">
+            <option value="recent">최근 방문</option>
+            <option value="rating">별점</option>
+            <option value="name">이름</option>
           </select>
         </label>
-        <label class="field">
-          <span class="field__label">방문 연도</span>
-          <select id="f-year" class="input"><option value="">전체</option></select>
-        </label>
-        <label class="field">
-          <span class="field__label">평가자</span>
-          <select id="f-by" class="input">
-            <option value="">전체</option>
-            <option value="태준">나</option>
-            <option value="배우자">배우자</option>
-            <option value="함께">함께</option>
-          </select>
-        </label>
       </div>
-      <div id="f-kinds" class="chips" role="group" aria-label="유형 필터"></div>
-      <div class="filters__row filters__row--end">
-        <div id="region-filter" class="region-filter" hidden>
-          <span id="region-filter-label"></span>
-          <button type="button" class="btn btn--small" id="region-filter-clear">해제</button>
-        </div>
-        <button type="button" class="btn btn--small" id="f-reset">필터 초기화</button>
-      </div>
+      <ul id="region-list" class="region-list"></ul>
+      <p id="list-empty" class="empty" hidden></p>
     </div>
 
-    <div class="panel__body">
-      <div id="tab-regions" class="tabpanel" role="tabpanel">
-        <div class="sortbar">
-          <label class="field">
-            <span class="field__label">정렬</span>
-            <select id="region-sort" class="input">
-              <option value="rating">평균 별점</option>
-              <option value="count">장소 수</option>
-              <option value="recent">최근 방문</option>
-            </select>
-          </label>
-        </div>
-        <ul id="region-list" class="cards"></ul>
+    <div id="view-detail" hidden>
+      <button type="button" id="detail-back" class="btn btn--quiet">← 전체 목록</button>
+      <h2 id="detail-name" class="detail__name"></h2>
+      <p id="detail-summary" class="detail__summary"></p>
+
+      <div class="section-head">
+        <h3 class="section-title">방문 기록 <span id="visit-count" class="count"></span></h3>
+        <button type="button" id="btn-add-visit" class="btn btn--primary">+ 방문 기록</button>
       </div>
-      <div id="tab-places" class="tabpanel" role="tabpanel" hidden>
-        <ul id="place-list" class="cards"></ul>
+      <ul id="visit-list" class="record-list"></ul>
+
+      <div class="section-head">
+        <h3 class="section-title">장소 <span id="place-count" class="count"></span></h3>
+        <button type="button" id="btn-add-place" class="btn">+ 장소</button>
       </div>
+      <ul id="place-list" class="record-list"></ul>
     </div>
+
   </aside>
 </main>
 
-<!-- 장소 입력 폼 -->
-<div class="modal" id="form-modal" hidden>
-  <div class="modal__backdrop" data-close="form"></div>
-  <div class="modal__box" role="dialog" aria-modal="true" aria-labelledby="form-title">
-    <h2 class="modal__title" id="form-title">장소 추가</h2>
-    <p class="locinfo" id="form-loc"></p>
-    <form id="place-form" novalidate>
-      <label class="field">
-        <span class="field__label">이름 <em>*</em></span>
-        <input type="text" id="pf-name" class="input" maxlength="80" required autocomplete="off" aria-label="장소 이름">
-      </label>
-      <div class="field-grid">
-        <label class="field">
-          <span class="field__label">유형</span>
-          <select id="pf-kind" class="input" aria-label="유형"></select>
-        </label>
-        <label class="field">
-          <span class="field__label">방문일</span>
-          <input type="date" id="pf-visited" class="input" aria-label="방문일">
-        </label>
-      </div>
-      <div class="field">
-        <span class="field__label">별점</span>
-        <div class="stars-input" id="pf-stars"></div>
-        <span class="stars-input__value" id="pf-stars-value">3.0</span>
-      </div>
-      <label class="field">
-        <span class="field__label">평가자</span>
-        <select id="pf-by" class="input" aria-label="평가자">
-          <option value="함께">함께</option>
-          <option value="태준">나</option>
-          <option value="배우자">배우자</option>
-        </select>
-      </label>
-      <div class="field" id="pf-city-wrap" hidden>
-        <span class="field__label">도시명 <em>*</em></span>
-        <div class="field__inline">
-          <input type="text" id="pf-city" class="input" maxlength="60" autocomplete="off" aria-label="도시명">
-          <button type="button" class="btn btn--small" id="pf-city-auto">자동 채우기</button>
-        </div>
-        <span class="field__note" id="pf-city-note"></span>
-      </div>
-      <label class="field">
-        <span class="field__label">메모</span>
-        <textarea id="pf-memo" class="input" rows="3" maxlength="500" aria-label="메모"></textarea>
-      </label>
-      <p class="form-error" id="pf-error" hidden></p>
-      <div class="modal__actions">
-        <button type="button" class="btn btn--danger" id="pf-delete" hidden>삭제</button>
-        <span class="spacer"></span>
-        <button type="button" class="btn" data-close="form">취소</button>
-        <button type="submit" class="btn btn--primary">저장</button>
-      </div>
-    </form>
-  </div>
-</div>
+<!-- 방문 기록 · 장소 폼 -->
+<dialog id="dlg-record" class="modal" aria-labelledby="rf-title">
+  <form id="record-form" class="modal__body" novalidate>
+    <h2 id="rf-title" class="modal__title"></h2>
+    <p id="rf-region" class="modal__sub"></p>
 
-<!-- 설정 / 저장 -->
-<div class="modal" id="settings-modal" hidden>
-  <div class="modal__backdrop" data-close="settings"></div>
-  <div class="modal__box" role="dialog" aria-modal="true" aria-labelledby="settings-title">
-    <h2 class="modal__title" id="settings-title">설정과 저장</h2>
+    <div class="field" id="rf-name-field">
+      <label class="field__label" for="rf-name">이름</label>
+      <input type="text" id="rf-name" class="input" maxlength="80" autocomplete="off" placeholder="예: 시장 칼국수집">
+    </div>
 
-    <section class="section">
-      <h3 class="section__title">GitHub 저장소</h3>
-      <p class="section__note">토큰은 이 브라우저(localStorage)에만 저장되며 서버로 보내지 않습니다.</p>
-      <div class="field-grid">
-        <label class="field">
-          <span class="field__label">owner/repo</span>
-          <input type="text" id="gh-repo" class="input" placeholder="사용자명/저장소명" autocomplete="off">
-        </label>
-        <label class="field">
-          <span class="field__label">브랜치</span>
-          <input type="text" id="gh-branch" class="input" placeholder="main" autocomplete="off">
-        </label>
-      </div>
-      <label class="field">
-        <span class="field__label">fine-grained PAT</span>
-        <input type="password" id="gh-token" class="input" placeholder="github_pat_..." autocomplete="off">
-      </label>
-      <p class="section__note" id="gh-token-state"></p>
-      <div class="btn-row">
-        <button type="button" class="btn" id="gh-save-settings">설정 저장</button>
-        <button type="button" class="btn" id="gh-clear-token">토큰 삭제</button>
-        <button type="button" class="btn btn--primary" id="gh-commit">GitHub에 저장</button>
-        <button type="button" class="btn" id="gh-pull">GitHub에서 불러오기</button>
-      </div>
-      <p class="section__status" id="gh-status"></p>
-    </section>
+    <div class="field" id="rf-kind-field">
+      <label class="field__label" for="rf-kind">유형</label>
+      <select id="rf-kind" class="input"></select>
+    </div>
 
-    <section class="section">
-      <h3 class="section__title">파일로 백업 / 복원</h3>
-      <div class="btn-row">
-        <button type="button" class="btn" id="btn-export">JSON 내보내기</button>
-        <label class="btn" for="import-file">JSON 가져오기</label>
-        <input type="file" id="import-file" accept="application/json,.json" class="visually-hidden">
+    <div class="field">
+      <span class="field__label" id="rf-stars-label">별점</span>
+      <div class="star-row">
+        <div id="rf-stars" class="star-input" role="group" aria-labelledby="rf-stars-label"></div>
+        <span id="rf-rating-text" class="star-row__text" aria-live="polite"></span>
       </div>
-      <p class="section__status" id="io-status"></p>
-    </section>
+      <span class="field__note">같은 별을 한 번 더 누르면 반 개가 됩니다.</span>
+    </div>
 
-    <section class="section">
-      <h3 class="section__title">로컬 캐시</h3>
-      <p class="section__note" id="cache-state"></p>
-      <div class="btn-row">
-        <button type="button" class="btn btn--danger" id="btn-clear-cache">로컬 캐시 비우기</button>
-      </div>
-    </section>
+    <div class="field" id="rf-date-field">
+      <label class="field__label" for="rf-date">방문일</label>
+      <input type="date" id="rf-date" class="input">
+    </div>
+
+    <div class="field" id="rf-city-field">
+      <label class="field__label" for="rf-city">도시 (선택)</label>
+      <input type="text" id="rf-city" class="input" maxlength="40" autocomplete="off" placeholder="비워 두면 국가 단위로 기록됩니다">
+      <div id="rf-city-chips" class="chips" hidden></div>
+    </div>
+
+    <div class="field">
+      <label class="field__label" for="rf-memo">메모</label>
+      <textarea id="rf-memo" class="input" rows="3" maxlength="1000"></textarea>
+    </div>
+
+    <div id="rf-error" class="form-error" role="alert" hidden>
+      <span id="rf-error-text"></span>
+      <button type="button" id="rf-error-token" class="btn btn--small" hidden>토큰 다시 입력</button>
+    </div>
 
     <div class="modal__actions">
-      <span class="spacer"></span>
-      <button type="button" class="btn" data-close="settings">닫기</button>
+      <button type="button" id="rf-cancel" class="btn">취소</button>
+      <button type="submit" id="rf-submit" class="btn btn--primary">저장</button>
+    </div>
+  </form>
+</dialog>
+
+<!-- 삭제 확인 -->
+<dialog id="dlg-confirm" class="modal modal--narrow" aria-labelledby="cf-title">
+  <div class="modal__body">
+    <h2 id="cf-title" class="modal__title">삭제할까요?</h2>
+    <p id="cf-text" class="modal__sub"></p>
+    <div id="cf-error" class="form-error" role="alert" hidden></div>
+    <div class="modal__actions">
+      <button type="button" id="cf-cancel" class="btn">취소</button>
+      <button type="button" id="cf-ok" class="btn btn--danger">삭제</button>
     </div>
   </div>
-</div>
+</dialog>
 
-<!-- 가져오기 확인 -->
-<div class="modal" id="confirm-modal" hidden>
-  <div class="modal__backdrop" data-close="confirm"></div>
-  <div class="modal__box modal__box--narrow" role="dialog" aria-modal="true" aria-labelledby="confirm-title">
-    <h2 class="modal__title" id="confirm-title">확인</h2>
-    <p class="confirm-text" id="confirm-text"></p>
-    <div class="modal__actions" id="confirm-actions"></div>
+<!-- 설정 -->
+<dialog id="dlg-settings" class="modal" aria-labelledby="st-title">
+  <div class="modal__body">
+    <h2 id="st-title" class="modal__title">설정</h2>
+    <p id="st-notice" class="notice" hidden></p>
+
+    <form id="token-form" class="field" novalidate>
+      <label class="field__label" for="st-token">쓰기 토큰</label>
+      <p id="st-token-status" class="token-status"></p>
+      <div class="inline">
+        <input type="password" id="st-token" class="input" autocomplete="off" autocapitalize="off" spellcheck="false"
+               placeholder="토큰 붙여넣기">
+        <button type="submit" class="btn btn--primary">저장</button>
+      </div>
+      <button type="button" id="st-token-clear" class="btn btn--danger btn--small" hidden>저장된 토큰 지우기</button>
+      <p id="st-token-error" class="form-error" role="alert" hidden></p>
+      <span class="field__note">토큰은 이 기기의 브라우저에만 저장됩니다. 토큰이 없으면 보기만 할 수 있습니다.</span>
+    </form>
+
+    <div class="field">
+      <span class="field__label">백업</span>
+      <button type="button" id="st-export" class="btn">JSON 내보내기</button>
+      <span class="field__note">지금 화면의 기록 전체를 파일로 내려받습니다.</span>
+    </div>
+
+    <div class="modal__actions">
+      <button type="button" id="st-close" class="btn">닫기</button>
+    </div>
   </div>
-</div>
+</dialog>
 
-<footer class="footer">
-  <span>경계 데이터: 통계청 2018 시군구 · Natural Earth 50m</span>
-  <span>지도: © OpenFreeMap · 타일 데이터 © OpenMapTiles · © OpenStreetMap 기여자</span>
-</footer>
+<div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 
-<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
-<!-- 베이스 레이어용 벡터 타일(한국어 라벨). 로드 실패 시 app.js 가 OSM 래스터로 되돌린다. -->
-<script src="https://unpkg.com/maplibre-gl@5.24.1/dist/maplibre-gl.js"></script>
-<script src="https://unpkg.com/@maplibre/maplibre-gl-leaflet@0.1.4/leaflet-maplibre-gl.js"></script>
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+        integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
 <script src="app.js"></script>
 </body>
 </html>

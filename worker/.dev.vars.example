@@ -1,0 +1,3 @@
+# 이 파일을 .dev.vars 로 복사한 뒤 값을 바꿔 쓴다. (.dev.vars 는 .gitignore 대상)
+# 예: openssl rand -hex 32
+WRITE_TOKEN=여기에-로컬-개발용-임의-문자열

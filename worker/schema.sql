@@ -1,0 +1,33 @@
+-- travel-log D1 스키마 (멱등: 여러 번 실행해도 안전)
+--
+-- 설계 메모 — places.data 를 JSON 블롭으로 두는 이유
+--   프런트(app.js)의 장소 필드 스키마가 아직 확정되지 않았다. 필드를 컬럼으로 풀면
+--   프런트가 필드를 하나 바꿀 때마다 마이그레이션이 필요하므로, 서버는 장소 객체를
+--   해석하지 않고 그대로 통과시키는(pass-through) 저장소 역할만 한다.
+--   대가: DB 수준의 타입/제약 검증이 없고, 필드 조건 조회(WHERE country = ...)에
+--   인덱스를 쓸 수 없다. 지금은 "전체 목록을 통째로 읽고 쓴다"가 유일한 접근 패턴이라
+--   문제가 되지 않는다.
+--   나중에 조회 조건이 필요해지면 테이블을 다시 만들지 말고 generated column + index 로
+--   승격한다. 예:
+--     ALTER TABLE places ADD COLUMN country TEXT
+--       GENERATED ALWAYS AS (json_extract(data, '$.country')) VIRTUAL;
+--     CREATE INDEX IF NOT EXISTS idx_places_country ON places(country);
+--
+-- 목록 순서: 별도 순서 컬럼 없이 rowid(삽입 순서)로 돌려준다. PUT 은 보낸 배열 순서대로
+--   다시 넣고, POST upsert 는 기존 행의 rowid 를 유지한다.
+
+CREATE TABLE IF NOT EXISTS places (
+  id         TEXT PRIMARY KEY,   -- 장소 id (data 안의 id 와 동일)
+  data       TEXT NOT NULL,      -- 장소 객체 전체(JSON 문자열)
+  updated_at TEXT NOT NULL       -- 서버가 이 행을 마지막으로 쓴 시각(ISO 8601, UTC)
+);
+
+-- 문서 전체에 대한 메타. version = 낙관적 동시성용 리비전 카운터(쓰기마다 +1).
+-- 주의: v 의 NOT NULL 제약은 Worker 의 If-Match 가드(src/index.js)가 의존한다. 지우지 말 것.
+CREATE TABLE IF NOT EXISTS meta (
+  k TEXT PRIMARY KEY,
+  v TEXT NOT NULL
+);
+
+INSERT OR IGNORE INTO meta (k, v) VALUES ('version', '1');
+INSERT OR IGNORE INTO meta (k, v) VALUES ('updatedAt', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));

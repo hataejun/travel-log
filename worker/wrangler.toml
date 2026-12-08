@@ -1,0 +1,21 @@
+name = "travel-log-api"
+main = "src/index.js"
+compatibility_date = "2026-12-01"
+
+# D1 바인딩. Worker 코드에서는 env.DB 로 접근한다.
+# database_id 는 `npx wrangler@latest d1 create travel-log` 가 출력하는 UUID 로 교체한다.
+# (로컬 개발 `--local` 은 이 플레이스홀더 그대로도 동작한다.)
+[[d1_databases]]
+binding = "DB"
+database_name = "travel-log"
+database_id = "2ebe7258-f98b-42d4-b16d-d37a34ef2c83"
+
+[vars]
+# CORS 허용 origin (쉼표 구분, 정확히 일치하는 것만 허용). 경로나 끝 슬래시를 붙이지 않는다.
+ALLOWED_ORIGINS = "https://hataejun.github.io,http://localhost:4178"
+# "false" 로 바꾸면 GET /api/places 도 Bearer 토큰을 요구한다.
+PUBLIC_READ = "true"
+
+# WRITE_TOKEN 은 여기에 쓰지 않는다(vars 는 평문으로 저장소·대시보드에 노출된다).
+#   배포:  npx wrangler@latest secret put WRITE_TOKEN
+#   로컬:  .dev.vars 파일 (WRITE_TOKEN=...) — .gitignore 대상

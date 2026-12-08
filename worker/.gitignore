@@ -1,0 +1,8 @@
+# 로컬 개발용 secret (WRITE_TOKEN). 절대 커밋 금지.
+.dev.vars
+.dev.vars.*
+!.dev.vars.example
+# wrangler 로컬 상태(로컬 D1 sqlite 등)
+.wrangler/
+node_modules/
+*.log
