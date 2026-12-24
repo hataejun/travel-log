@@ -1,3 +1,4 @@
 # 이 파일을 .dev.vars 로 복사한 뒤 값을 바꿔 쓴다. (.dev.vars 는 .gitignore 대상)
-# 예: openssl rand -hex 32
-WRITE_TOKEN=여기에-로컬-개발용-임의-문자열
+# WRITE_TOKEN 은 가족 암호다(이름은 예전 그대로). 로컬 개발용 값을 넣고, 운영에서 쓰는 암호는 넣지 않는다.
+# 띄어쓰기나 한글이 있으면 큰따옴표로 감싼다. 예: WRITE_TOKEN="로컬에서만 쓰는 암호 문장"
+WRITE_TOKEN="여기에-로컬-개발용-암호"

@@ -1,6 +1,9 @@
 /**
  * travel-log-api — Cloudflare Workers + D1 저장 API (의존성 0)
  *
+ * 모든 요청(OPTIONS 제외)은 가족 암호가 있어야 한다: Authorization: Bearer <암호>
+ * 암호는 한글도 쓸 수 있도록 "앞뒤 공백 제거 → NFC → 퍼센트 인코딩"해서 보낸다(encodeURIComponent).
+ *
  *   GET    /api/places       → { version, updatedAt, places:[...] }   (data/places.json 과 같은 모양)
  *   PUT    /api/places       → 전체 목록 교체. If-Match: <version> 필수. 불일치 시 409
  *   POST   /api/places       → 장소 1개 upsert (If-Match 는 선택)
@@ -8,9 +11,12 @@
  *
  * 바인딩/환경:
  *   DB               D1 데이터베이스 (schema.sql)
- *   WRITE_TOKEN      secret. 쓰기 요청의 Authorization: Bearer <token> 과 비교
+ *   WRITE_TOKEN      secret. 가족 암호(이름은 예전 그대로). 읽기·쓰기 요청의 Bearer 값과 비교한다.
+ *                    없으면 읽기와 쓰기를 모두 거부한다(503).
  *   ALLOWED_ORIGINS  쉼표 구분 origin 목록. 정확히 일치하는 origin 만 CORS 허용
- *   PUBLIC_READ      "false" 로 두면 GET 도 토큰을 요구 (기본: 공개)
+ *   PUBLIC_READ      정확히 "true" 일 때만 GET 을 암호 없이 연다. 없거나 다른 값이면 비공개(기본).
+ *   AUTH_LIMITER     (선택) rate limiting 바인딩. 틀린 암호를 되풀이해 보내는 주소를 잠시 막는다.
+ *                    바인딩이 없거나 실패해도 인증은 그대로 동작한다.
  */
 
 const MAX_PLACES = 5000;              // 전체 장소 개수 상한
@@ -19,6 +25,13 @@ const MAX_BODY_BYTES = 8 * 1024 * 1024; // 요청 본문 전체 상한
 const MAX_ID_LENGTH = 200;
 // D1 은 바인딩 문자열 1개가 2MB 를 넘을 수 없다. 여유를 두고 잘라 넣는다.
 const INSERT_CHUNK_BYTES = 900 * 1024;
+
+// 암호 추측 막기: 한 주소에서 틀린 암호를 이 횟수까지는 401 로 답하고, 넘으면 그 주소를 잠시 막는다(429).
+// wrangler.toml 의 [[ratelimits]] 값과 맞춰 둔다.
+const AUTH_FAIL_LIMIT = 10;
+const AUTH_WINDOW_SECONDS = 60;
+const MAX_AUTH_HEADER_LENGTH = 2048;  // 이보다 긴 Authorization 값은 풀어 보지 않고 거절한다
+const MAX_TRACKED_CLIENTS = 5000;     // 실패를 기억해 두는 주소 수의 상한(메모리)
 
 const ALLOW_METHODS = 'GET, PUT, POST, DELETE, OPTIONS';
 const ALLOW_HEADERS = 'authorization, content-type, if-match';
@@ -80,7 +93,7 @@ async function handle(request, env, cors) {
   }
 
   // 브라우저가 보낸 요청(Origin 헤더 있음)인데 허용 목록에 없으면 거부한다.
-  // Origin 이 없는 요청(curl, seed.mjs)은 CORS 대상이 아니므로 통과 — 쓰기는 어차피 토큰이 막는다.
+  // Origin 이 없는 요청(curl, seed.mjs)은 CORS 대상이 아니므로 통과 — 읽기와 쓰기는 어차피 가족 암호가 막는다.
   const origin = request.headers.get('Origin');
   if (origin && !cors['Access-Control-Allow-Origin']) {
     throw new HttpError(403, 'origin_not_allowed', '허용되지 않은 origin 입니다.');
@@ -90,8 +103,11 @@ async function handle(request, env, cors) {
     return new Response(null, { status: 204, headers: Object.assign({ Allow: allowed.join(', ') }, cors) });
   }
 
-  if (method !== 'GET' || env.PUBLIC_READ === 'false') {
-    requireAuth(request, env);
+  // 기록(409 응답에 실리는 최신 문서 포함)은 여기를 통과한 요청에만 나간다.
+  // 안전한 쪽이 기본이다: PUBLIC_READ 가 정확히 "true" 일 때만 GET 을 암호 없이 연다.
+  const secret = familySecret(env);
+  if (method !== 'GET' || env.PUBLIC_READ !== 'true') {
+    await requireAuth(request, env, secret);
   }
 
   if (method === 'GET') return getPlaces(env, cors);
@@ -355,20 +371,134 @@ function requireIfMatch(request) {
 
 /* ------------------------------------------------------------------ 인증 */
 
-function requireAuth(request, env) {
-  const secret = env.WRITE_TOKEN;
-  if (typeof secret !== 'string' || secret.length === 0) {
-    // 토큰이 설정되지 않은 배포에서 쓰기가 열려 버리는 일을 막는다(fail closed).
+/** 암호를 견주기 전에 맞추는 모양: 앞뒤 공백 제거 + NFC(맥에서 붙여 넣으면 한글 자모가 풀려 있을 수 있다). */
+function normalizePass(text) {
+  return String(text).trim().normalize('NFC');
+}
+
+/** 서버에 등록된 가족 암호. 없으면 읽기와 쓰기를 모두 거부한다(fail closed). */
+function familySecret(env) {
+  const secret = typeof env.WRITE_TOKEN === 'string' ? normalizePass(env.WRITE_TOKEN) : '';
+  if (!secret) {
     console.error('WRITE_TOKEN secret 이 설정되지 않았습니다.');
     throw new HttpError(503, 'not_configured', '서버 설정이 완료되지 않았습니다.');
   }
-  const header = request.headers.get('Authorization') || '';
+  return secret;
+}
+
+/**
+ * 가족 암호 확인. 오류 문구와 로그에는 받은 헤더나 암호를 싣지 않는다.
+ * 틀린 암호를 보낸 요청만 센다 — 맞는 암호를 쓰는 가족은 세지 않는다.
+ * 다만 이미 막힌 주소에서 온 요청은 암호가 맞아도 막힌 동안에는 거절한다(그래야 추측이 느려진다).
+ */
+async function requireAuth(request, env, secret) {
+  const client = clientKey(request);
+  const waitSeconds = blockedSeconds(client);
+  if (waitSeconds > 0) throw tooManyAttempts(waitSeconds);
+
+  const header = request.headers.get('Authorization');
+  if (header === null) throw unauthorized(); // 암호를 보내지 않은 요청은 추측이 아니므로 세지 않는다
+  if (passMatches(header, secret)) return;
+
+  if (await noteFailure(env, client)) throw tooManyAttempts(AUTH_WINDOW_SECONDS);
+  throw unauthorized();
+}
+
+function unauthorized() {
+  return new HttpError(401, 'unauthorized', '가족 암호가 없거나 맞지 않습니다.', {
+    headers: { 'WWW-Authenticate': 'Bearer' },
+  });
+}
+
+function tooManyAttempts(seconds) {
+  return new HttpError(429, 'too_many_attempts', '암호를 여러 번 틀려 잠시 막았습니다. 잠시 뒤 다시 시도해 주세요.', {
+    headers: { 'Retry-After': String(seconds) },
+  });
+}
+
+/**
+ * Authorization 값이 가족 암호와 같은가.
+ * 앱은 암호를 퍼센트 인코딩해 보낸다(헤더에는 한글을 그대로 실을 수 없다). 풀어서 NFC 로 맞춘 뒤 견준다.
+ * 인코딩하지 않고 보낸 값(curl 로 보낸 영문·숫자 암호)도 통하도록 받은 글자 그대로도 견준다.
+ * 풀 수 없는 인코딩은 오류가 아니라 틀린 암호다.
+ */
+function passMatches(header, secret) {
+  if (header.length > MAX_AUTH_HEADER_LENGTH) return false;
   const match = /^Bearer[ ]+(.+)$/i.exec(header);
-  if (!match || !timingSafeEqual(match[1].trim(), secret)) {
-    throw new HttpError(401, 'unauthorized', '인증 토큰이 없거나 올바르지 않습니다.', {
-      headers: { 'WWW-Authenticate': 'Bearer' },
-    });
+  if (!match) return false;
+  const raw = normalizePass(match[1]);
+  let decoded = raw;
+  try {
+    decoded = normalizePass(decodeURIComponent(match[1]));
+  } catch (e) {
+    /* 잘못된 퍼센트 인코딩 */
   }
+  // 한쪽이 맞아도 다른 쪽을 끝까지 견준다(걸린 시간으로 어느 쪽인지 드러나지 않게).
+  const sameDecoded = timingSafeEqual(decoded, secret);
+  const sameRaw = timingSafeEqual(raw, secret);
+  return sameDecoded || sameRaw;
+}
+
+/* ---------- 암호 추측 막기 ---------- */
+
+// 이 Worker 인스턴스가 기억하는 실패: 주소 → { count, resetAt, blockedUntil }.
+// 인스턴스마다 따로이고 언제든 사라질 수 있다. rate limiting 바인딩이 없을 때(로컬 개발)의 대비이자,
+// 바인딩이 "넘었다"고 한 주소를 맞는 암호까지 잠시 막아 두는 자리다(바인딩에는 세지 않고 물어보는 방법이 없다).
+const authFailures = new Map();
+
+/** 요청을 보낸 주소. IPv6 는 한 가입자가 주소를 마음대로 바꿀 수 있으므로 앞 64비트로 묶는다. */
+function clientKey(request) {
+  const ip = (request.headers.get('CF-Connecting-IP') || '').trim().toLowerCase();
+  if (!ip) return 'unknown';
+  if (ip.indexOf(':') === -1 || ip.indexOf('.') !== -1) return ip;
+  const halves = ip.split('::');
+  const head = halves[0] ? halves[0].split(':') : [];
+  const tail = halves.length > 1 && halves[1] ? halves[1].split(':') : [];
+  const fill = halves.length > 1 ? new Array(Math.max(0, 8 - head.length - tail.length)).fill('0') : [];
+  return head.concat(fill, tail).slice(0, 4).map(function (part) { return part.replace(/^0+(?=.)/, ''); }).join(':') + '::/64';
+}
+
+/** 이 주소가 막혀 있으면 남은 시간(초), 아니면 0 */
+function blockedSeconds(client) {
+  const entry = authFailures.get(client);
+  if (!entry) return 0;
+  const left = entry.blockedUntil - Date.now();
+  return left > 0 ? Math.ceil(left / 1000) : 0;
+}
+
+/** 틀린 암호 한 번을 적는다. 한도를 넘었으면 그 주소를 잠시 막고 true 를 돌려준다. */
+async function noteFailure(env, client) {
+  const now = Date.now();
+  let entry = authFailures.get(client);
+  if (!entry || entry.resetAt <= now) {
+    if (authFailures.size >= MAX_TRACKED_CLIENTS) forgetExpired(now);
+    entry = { count: 0, resetAt: now + AUTH_WINDOW_SECONDS * 1000, blockedUntil: 0 };
+    authFailures.set(client, entry);
+  }
+  entry.count += 1;
+  let over = entry.count > AUTH_FAIL_LIMIT;
+
+  // Cloudflare rate limiting 바인딩: 같은 지역(데이터센터)의 인스턴스들이 횟수를 함께 센다.
+  // 없거나 실패해도 인증은 그대로 동작해야 하므로 오류는 삼킨다.
+  const limiter = env.AUTH_LIMITER;
+  if (limiter && typeof limiter.limit === 'function') {
+    try {
+      const outcome = await limiter.limit({ key: 'auth:' + client });
+      if (outcome && outcome.success === false) over = true;
+    } catch (e) {
+      console.error('AUTH_LIMITER 호출 실패');
+    }
+  }
+  if (over) entry.blockedUntil = now + AUTH_WINDOW_SECONDS * 1000;
+  return over;
+}
+
+/** 기억해 둔 주소가 너무 많으면 끝난 것을 버리고, 그래도 많으면 모두 버린다(메모리 상한). */
+function forgetExpired(now) {
+  authFailures.forEach(function (entry, key) {
+    if (entry.resetAt <= now && entry.blockedUntil <= now) authFailures.delete(key);
+  });
+  if (authFailures.size >= MAX_TRACKED_CLIENTS) authFailures.clear();
 }
 
 /**
@@ -400,7 +530,7 @@ function corsHeaders(request, env) {
   headers['Access-Control-Allow-Origin'] = origin;
   headers['Access-Control-Allow-Methods'] = ALLOW_METHODS;
   headers['Access-Control-Allow-Headers'] = ALLOW_HEADERS;
-  headers['Access-Control-Expose-Headers'] = 'ETag';
+  headers['Access-Control-Expose-Headers'] = 'ETag, Retry-After';
   headers['Access-Control-Max-Age'] = '86400';
   return headers;
 }
@@ -417,7 +547,12 @@ function documentResponse(status, doc, cors) {
 
 function json(status, body, cors, extraHeaders) {
   const headers = Object.assign(
-    { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' },
+    {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+      'X-Robots-Tag': 'noindex, nofollow',
+    },
     cors,
     extraHeaders
   );

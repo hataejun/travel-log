@@ -3,6 +3,7 @@
    여행 한 건(기간 + 다녀온 지역 여러 곳)을 기록 하나로 남기고, 다녀온 지역을 지도에 칠한다.
    빌드 도구 없음. Leaflet 1.9.4 를 타일 없이 경계 도형을 그리는 데만 쓴다.
    기록은 저장 서버(worker/)에 레코드 단위로 POST / DELETE 한다.
+   읽기와 쓰기 모두 가족 암호가 있어야 한다. 암호가 확인되기 전에는 기록을 받지도 보여 주지도 않는다.
    ========================================================================== */
 (function () {
   'use strict';
@@ -67,6 +68,7 @@
   const CAN_HOVER = window.matchMedia('(hover: hover)').matches;
   const COARSE = window.matchMedia('(pointer: coarse)').matches; // 주 입력 장치가 손가락인 기기
   const KEPT_TEXT = '다른 기기의 내용을 그대로 두었습니다.';
+  const GATE_NOTE = '가족 암호를 입력하면 기록을 볼 수 있습니다. 이 기기에서는 처음 한 번만 입력합니다.';
 
   /* ========== 유틸 ========== */
 
@@ -201,7 +203,9 @@
     loaded: false,       // 서버 또는 캐시에서 한 번이라도 불러왔는가
     offline: false,      // 서버에 못 닿아 저장된 사본을 보는 중(읽기 전용)
     syncing: false,
-    token: '',
+    token: '',           // 가족 암호. 서버가 맞다고 확인한 것만 담는다. 비어 있으면 기록을 받지도 보여 주지도 않는다
+    tokenBase: '',       // 그 암호를 확인받은 서버 주소. 암호는 이 주소로만 보낸다
+    tokenKept: false,    // 암호가 이 브라우저에 저장되어 있는가(저장할 수 없는 환경이면 이 탭만 기억한다)
     sort: 'recent',
   };
 
@@ -369,7 +373,43 @@
 
   /* ========== API (저장 서버) ========== */
 
-  function apiBase() { return (lsGet(LS.apiBase) || API_BASE).replace(/\/+$/, ''); }
+  /** 이 기기 안에서 도는 주소인가(로컬 개발) */
+  function isLocalHost(hostname) { return hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '[::1]'; }
+
+  /**
+   * 저장 서버 주소. localStorage 의 travel-log:api-base 로 바꾸는 것은 개발용이라,
+   * 이 페이지를 로컬에서 열었고 바꾼 주소도 로컬일 때만 듣는다(배포한 앱에서는 암호가 다른 서버로 나갈 길이 없다).
+   */
+  function apiBase() {
+    const custom = lsGet(LS.apiBase);
+    if (custom && isLocalHost(window.location.hostname)) {
+      try {
+        const url = new URL(custom);
+        if ((url.protocol === 'http:' || url.protocol === 'https:') && isLocalHost(url.hostname)) return url.origin;
+      } catch (err) { /* 주소가 아니다 */ }
+    }
+    return API_BASE;
+  }
+
+  /* ---------- 가족 암호 ---------- */
+
+  /** 서버와 같은 규칙으로 맞춘다: 앞뒤 공백 제거 + NFC(맥에서 붙여 넣은 한글은 자모가 풀려 있을 수 있다). */
+  function normalizePass(text) { return String(text).trim().normalize('NFC'); }
+
+  /**
+   * 이 기기에 저장된 암호. 확인받은 서버 주소와 함께 적어 두고, 지금 쓰는 주소와 다르면 없는 것으로 본다
+   * (서버 주소가 바뀌었을 때 암호가 그 주소로 나가지 않게).
+   */
+  function readSavedPass() {
+    const text = lsGet(LS.token);
+    if (!text) return '';
+    let saved = null;
+    try { saved = JSON.parse(text); } catch (err) { /* 예전 형식 */ }
+    if (saved && typeof saved === 'object') return typeof saved.token === 'string' && saved.base === apiBase() ? saved.token : '';
+    return apiBase() === API_BASE ? normalizePass(text) : ''; // 예전 형식(암호 글자만 저장): 기본 서버의 암호로 본다
+  }
+
+  function savePass(pass, base) { return lsSet(LS.token, JSON.stringify({ base: base, token: pass })); }
 
   function apiError(message, status) {
     const err = new Error(message);
@@ -377,42 +417,66 @@
     return err;
   }
 
-  function describeHttpError(status, payload) {
-    if (status === 401) return '토큰이 올바르지 않습니다. 설정에서 쓰기 토큰을 다시 입력해 주세요.';
+  /** wait 는 서버가 알려 준 기다릴 시간(초, 모르면 0) */
+  function describeHttpError(status, payload, wait) {
+    if (status === 401) return '가족 암호가 바뀌어 저장하지 못했습니다. 암호를 다시 입력한 뒤 한 번 더 눌러 주세요.';
     if (status === 403) return '이 주소에서는 저장 서버를 쓸 수 없습니다(허용되지 않은 주소).';
     if (status === 409) return '다른 기기에서 먼저 저장했습니다. 설정에서 새로고침한 뒤 다시 시도해 주세요.';
     if (status === 413) return '내용이 너무 깁니다. 메모를 줄여 주세요.';
+    if (status === 429) return '이 인터넷 주소에서 틀린 암호가 여러 번 들어와 서버가 잠시 막았습니다. ' + (wait ? '약 ' + wait + '초' : '잠시') + ' 뒤에 다시 시도해 주세요.';
     if (status >= 500) return '저장 서버에 문제가 생겼습니다. 잠시 뒤 다시 시도해 주세요.';
     return (payload && payload.error) || '요청을 처리하지 못했습니다(오류 ' + status + ').';
   }
 
+  /** 서버에 닿지 못한 이유 */
+  function describeNetworkError(err) {
+    if (window.navigator && window.navigator.onLine === false) return '인터넷에 연결되어 있지 않습니다. 연결을 확인하고 다시 시도해 주세요.';
+    if (err && err.name === 'AbortError') return '서버가 응답하지 않습니다(시간 초과). 잠시 뒤 다시 시도해 주세요.';
+    return '서버에 연결하지 못했습니다. 인터넷 연결을 확인하고 다시 시도해 주세요.';
+  }
+
+  /** 429 응답의 Retry-After(초). 없거나 읽을 수 없으면 0 */
+  function retryAfter(res) {
+    const wait = res.headers && typeof res.headers.get === 'function' ? Number(res.headers.get('Retry-After')) : NaN;
+    return Number.isFinite(wait) && wait > 0 ? Math.ceil(wait) : 0;
+  }
+
   /**
-   * 읽기(GET)는 인증 없이, 쓰기(POST·DELETE)는 Bearer 토큰으로 보낸다.
+   * 읽기와 쓰기 모두 가족 암호를 Bearer 로 보낸다. 헤더에는 한글을 그대로 실을 수 없어 퍼센트 인코딩한다(서버가 푼다).
+   * auth 를 주지 않으면 저장된 암호로, 그 암호를 확인받은 주소로만 보낸다. 암호 화면은 확인할 암호를 auth 로 준다.
+   * 저장된 암호에 서버가 401 을 주면(암호가 바뀜) 이 기기의 암호와 기록을 치우고 암호 화면으로 간다.
    * ifMatch 가 숫자면 서버 문서가 그 번호일 때만 쓰게 한다(아니면 서버가 409 로 거절).
    * 실패는 한국어 메시지를 담아 던지고, 서버가 준 본문은 err.payload 에 붙인다.
    */
-  async function apiRequest(method, path, body, ifMatch) {
-    const headers = {};
-    if (method !== 'GET') headers.Authorization = 'Bearer ' + state.token;
+  async function apiRequest(method, path, body, ifMatch, auth) {
+    const saved = !auth;
+    if (saved) {
+      if (state.token && state.tokenBase !== apiBase()) lock('서버 주소가 바뀌었습니다. 가족 암호를 다시 입력해 주세요.');
+      if (!state.token) { openGate(); throw apiError(describeHttpError(401), 401); }
+      auth = { token: state.token, base: state.tokenBase };
+    }
+    const headers = { Authorization: 'Bearer ' + encodeURIComponent(auth.token) };
     if (body !== undefined) headers['Content-Type'] = 'application/json';
     if (typeof ifMatch === 'number') headers['If-Match'] = '"' + ifMatch + '"';
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), FETCH_TIMEOUT_MS);
     let res;
     try {
-      res = await fetch(apiBase() + path, {
+      res = await fetch(auth.base + path, {
         method: method, headers: headers, cache: 'no-store', signal: ctrl.signal,
         body: body === undefined ? undefined : JSON.stringify(body),
       });
     } catch (err) {
-      throw apiError('서버에 연결하지 못했습니다. 인터넷 연결을 확인하고 다시 시도해 주세요.', 0);
+      throw apiError(describeNetworkError(err), 0);
     } finally {
       clearTimeout(timer);
     }
     let payload = null;
     try { payload = await res.json(); } catch (err) { /* 본문이 없거나 JSON 이 아님 */ }
     if (!res.ok) {
-      const failure = apiError(describeHttpError(res.status, payload), res.status);
+      // 그 사이 암호를 새로 넣었으면(다른 암호가 저장돼 있으면) 건드리지 않는다.
+      if (res.status === 401 && saved && state.token === auth.token) lock('가족 암호가 바뀌었습니다. 새 암호를 입력해 주세요.');
+      const failure = apiError(describeHttpError(res.status, payload, retryAfter(res)), res.status);
       failure.payload = payload;
       throw failure;
     }
@@ -427,7 +491,9 @@
     } catch (err) { return null; }
   }
 
+  /** 받아 둔 사본. 암호가 있는 동안에만 남긴다. */
   function writeCache() {
+    if (!state.token) return;
     lsSet(LS.cache, JSON.stringify({ savedAt: nowISO(), version: state.serverVersion, places: state.raw }));
   }
 
@@ -442,6 +508,7 @@
   /** 서버에서 전체를 다시 받는다. silent 면 실패해도 화면을 건드리지 않는다. */
   async function sync(opts) {
     if (state.syncing) return;
+    if (!state.token) { openGate(); return; } // 암호 없이는 서버에 묻지 않는다
     state.syncing = true;
     renderRefreshButton(!opts.silent);
     try {
@@ -452,22 +519,29 @@
       adoptDocument(doc);
       if (opts.announce) toast('최신 기록을 불러왔습니다.');
     } catch (err) {
-      if (!opts.silent) enterOffline();
+      // 401(암호가 바뀜)은 apiRequest 가 이미 암호 화면으로 보냈다. 사본을 보여 주지 않는다.
+      if (err.status !== 401 && !opts.silent) enterOffline(err);
     } finally {
       state.syncing = false;
       renderRefreshButton(false);
     }
   }
 
-  /** 서버에 못 닿았을 때: 저장된 사본으로 보여 주고 쓰기를 막는다. */
-  function enterOffline() {
+  /**
+   * 서버에서 받지 못했을 때: 저장된 사본으로 보여 주고 쓰기를 막는다. 암호가 저장된 기기에서만 여기로 온다.
+   * 서버가 답은 했지만 거절한 경우(잠시 막힘, 서버 문제 등)에는 그 이유를 알린다.
+   */
+  function enterOffline(err) {
     const cache = state.loaded ? null : readCache();
     const hasCopy = state.loaded || !!cache;
+    const refused = err && err.status ? err.message : '';
     state.offline = true;
     if (!state.loaded) applyRaw(cache ? cache.places : []);
-    showBanner(hasCopy
-      ? '서버에 연결하지 못해 저장된 사본을 보여 줍니다(읽기 전용).'
-      : '서버에 연결하지 못했습니다. 저장된 사본이 없어 빈 화면을 보여 줍니다(읽기 전용).',
+    showBanner(refused
+      ? refused + (hasCopy ? ' 저장된 사본을 보여 줍니다(읽기 전용).' : ' 저장된 사본이 없어 빈 화면을 보여 줍니다(읽기 전용).')
+      : hasCopy
+        ? '서버에 연결하지 못해 저장된 사본을 보여 줍니다(읽기 전용).'
+        : '서버에 연결하지 못했습니다. 저장된 사본이 없어 빈 화면을 보여 줍니다(읽기 전용).',
     '다시 시도', () => sync({ announce: true }));
   }
 
@@ -641,8 +715,10 @@
     return state.agg.byRegion.get(regionId(region.scope, region.key)) || null;
   }
 
+  /** 화면에 쓰는 기록을 바꾸는 유일한 곳. 암호가 없으면 무엇을 받았든 비운다(늦게 도착한 응답이 화면에 남지 않게). */
   function applyRaw(rawList) {
-    state.raw = rawList;
+    state.raw = state.token ? rawList : [];
+    rawList = state.raw;
     state.records = rawList.map(sanitizeRecord).filter(Boolean);
     state.agg = computeAgg(state.records);
     state.loaded = true;
@@ -1911,7 +1987,7 @@
       await perform({ id: target.id, record: record, base: target.raw, version: state.serverVersion },
         { done: () => {}, kept: () => toast(KEPT_TEXT) });
     } catch (err) {
-      if (err.status === 401) openSettings(err.message); else toast(err.message);
+      toast(err.message);
     } finally {
       likeBusy = false;
       renderPanel();
@@ -1953,10 +2029,10 @@
 
   /* ========== 폼 공통 ========== */
 
-  /** 쓰기 전에 확인: 읽기 전용이면 알리고, 토큰이 없으면 토큰 입력으로 안내한다. */
+  /** 쓰기 전에 확인: 암호가 없으면 암호 화면으로 보내고, 읽기 전용이면 알린다. */
   function ensureWritable() {
+    if (!state.token) { openGate(); return false; }
     if (state.offline) { toast('서버에 연결되지 않아 지금은 읽기 전용입니다. 다시 시도를 눌러 주세요.'); return false; }
-    if (!state.token) { openSettings('기록을 남기려면 쓰기 토큰이 필요합니다. 아래에 토큰을 입력해 주세요.'); return false; }
     return true;
   }
 
@@ -2512,50 +2588,145 @@
     }
   }
 
-  /* ========== 설정 (쓰기 토큰 · 새로고침 · 백업) ========== */
+  /* ========== 가족 암호 화면 ========== */
 
-  function maskToken(token) {
-    return token.length < 8 ? '•'.repeat(token.length) : token.slice(0, 2) + '•'.repeat(6) + token.slice(-2);
+  const gate = { busy: false };
+
+  /** 암호 칸의 글자를 보이거나 가린다. 한글 암호는 보이는 상태에서만 한글로 입력된다(가린 칸은 영문 자판만 받는다). */
+  function showPass(on) {
+    $('gate-pass').type = on ? 'text' : 'password';
+    $('gate-toggle').textContent = on ? '숨기기' : '보기';
+    $('gate-toggle').setAttribute('aria-label', on ? '암호 숨기기' : '암호 보기');
   }
 
-  function renderTokenStatus() {
-    $('st-token-status').textContent = state.token
-      ? '저장된 토큰: ' + maskToken(state.token)
-      : '저장된 토큰이 없습니다(읽기 전용).';
-    $('st-token-clear').hidden = !state.token;
+  /** 암호 화면을 띄운다. 화면 전체를 덮고, 암호가 확인될 때까지 닫히지 않는다. note 는 왜 다시 묻는지 알리는 글. */
+  function openGate(note) {
+    const dialog = $('dlg-gate');
+    if (note || !dialog.open) $('gate-note').textContent = note || GATE_NOTE;
+    if (dialog.open) return;
+    $('gate-pass').value = '';
+    $('gate-error').hidden = true;
+    showPass(false);
+    dialog.showModal();
+    $('gate-pass').focus();
   }
 
-  function openSettings(notice) {
-    $('st-notice').textContent = notice || '';
-    $('st-notice').hidden = !notice;
-    $('st-token').value = '';
-    $('st-token-error').hidden = true;
-    renderTokenStatus();
+  function closeGate() {
+    $('gate-pass').value = '';
+    showPass(false);
+    ['tf', 'pf'].forEach((prefix) => { $(prefix + '-error-token').hidden = true; });
+    if ($('dlg-gate').open) $('dlg-gate').close();
+  }
+
+  function showGateError(text) {
+    $('gate-error').textContent = text;
+    $('gate-error').hidden = false;
+  }
+
+  /**
+   * 이 기기에서 암호와 기록을 치우고 암호 화면으로 간다: 저장된 암호, 받아 둔 사본, 화면의 기록(목록·통계·지도 색).
+   * 열려 있는 폼은 닫지 않는다(적던 내용을 지킨다). 암호 화면이 그 위를 덮고, 암호를 다시 넣으면 폼으로 돌아온다.
+   */
+  function lock(note) {
+    lsRemove(LS.token);
+    lsRemove(LS.cache);
+    state.token = '';
+    state.tokenBase = '';
+    state.tokenKept = false;
+    state.serverVersion = null;
+    state.lastSync = 0;
+    state.offline = false;
+    hideBanner();
+    applyRaw([]);
+    state.loaded = false;
+    if (map) clearScreens();
+    openGate(note);
+  }
+
+  // 기록의 글자가 남아 있을 수 있는 자리: 상세 화면들, 그리고 닫혀 있는 대화상자(마지막으로 열었을 때의 내용)
+  const DETAIL_IDS = ['sido-title', 'sido-summary', 'sido-list', 'region-name', 'region-summary', 'region-cities', 'region-trips', 'place-list',
+    'trip-title', 'trip-period', 'trip-regions', 'trip-places', 'trip-memo', 'place-name', 'place-summary', 'place-region', 'place-trip', 'place-memo', 'hover-pill'];
+  const DIALOG_IDS = {
+    'dlg-trip': ['tf-title', 'tf-memo', 'tf-regions', 'tf-start', 'tf-end'],
+    'dlg-place': ['pf-name', 'pf-memo', 'pf-city', 'pf-region', 'pf-trip', 'pf-stop'],
+    'dlg-confirm': ['cf-text'],
+    'dlg-conflict': ['cx-text', 'cx-theirs', 'cx-diff'],
+  };
+
+  /** 암호를 치울 때: 보고 있던 상세를 닫고, 가려져 있는 화면과 닫힌 대화상자에 남은 기록의 글자까지 비운다. */
+  function clearScreens() {
+    const wipe = (id) => { $(id).replaceChildren(); $(id).value = ''; };
+    state.trail = [];
+    state.hover = null;
+    showScreen(listScreen(state.tab), false);
+    [renderHome, renderTrips, renderPlaces].forEach((render) => render());
+    DETAIL_IDS.forEach(wipe);
+    Object.keys(DIALOG_IDS).forEach((dialogId) => { if (!$(dialogId).open) DIALOG_IDS[dialogId].forEach(wipe); });
+  }
+
+  /** 암호 화면의 "열기": 적은 암호로 기록을 받아 본다. 서버가 맞다고 한 암호만 저장한다. */
+  async function submitGate(event) {
+    event.preventDefault();
+    if (gate.busy) return;
+    const auth = { token: normalizePass($('gate-pass').value), base: apiBase() };
+    if (!auth.token) { showGateError('암호를 입력해 주세요.'); return; }
+    try { encodeURIComponent(auth.token); } catch (err) { showGateError('암호에 쓸 수 없는 글자가 있습니다.'); return; }
+    $('gate-error').hidden = true;
+    gate.busy = true;
+    $('gate-submit').disabled = true;
+    $('gate-submit').textContent = '확인 중…';
+    try {
+      const doc = await apiRequest('GET', '/api/places', undefined, undefined, auth);
+      if (!Array.isArray(doc.places)) throw apiError('서버 응답을 이해하지 못했습니다.', 200);
+      unlock(auth, doc);
+    } catch (err) {
+      showGateError(err.status === 401 ? '암호가 맞지 않습니다.' : err.message);
+    } finally {
+      gate.busy = false;
+      $('gate-submit').disabled = false;
+      $('gate-submit').textContent = '열기';
+    }
+  }
+
+  /** 확인된 암호를 저장하고, 함께 받은 기록으로 화면을 채운다. */
+  function unlock(auth, doc) {
+    state.tokenKept = savePass(auth.token, auth.base);
+    state.token = auth.token;
+    state.tokenBase = auth.base;
+    closeGate();
+    if (!state.tokenKept) toast('이 브라우저에는 암호를 저장할 수 없어, 다음에 열 때 다시 입력해야 합니다.');
+    if (!map) return; // 지도가 준비되기 전이다. 준비되면 init 이 기록을 받는다
+    state.offline = false;
+    hideBanner();
+    adoptDocument(doc);
+  }
+
+  /** 다른 탭에서 암호를 지우거나 바꿨으면(또는 서버 주소가 바뀌었으면) 이 탭도 따라간다. */
+  function followSavedPass() {
+    if (state.token && !state.tokenKept) return; // 저장하지 못해 이 탭만 기억하는 암호
+    const saved = readSavedPass();
+    if (saved === state.token) return;
+    if (!saved) { lock('다른 탭에서 암호를 지웠습니다. 다시 보려면 가족 암호를 입력해 주세요.'); return; }
+    state.token = saved;
+    state.tokenBase = apiBase();
+    state.tokenKept = true;
+    closeGate();
+    if (map) sync({});
+  }
+
+  /* ========== 설정 (가족 암호 · 새로고침 · 백업) ========== */
+
+  function openSettings() {
+    $('st-pass-status').textContent = state.tokenKept
+      ? '이 기기에 가족 암호가 저장되어 있습니다.'
+      : '이 브라우저에는 암호를 저장할 수 없어, 창을 닫으면 다시 입력해야 합니다.';
     if (!$('dlg-settings').open) $('dlg-settings').showModal();
   }
 
-  function saveToken(event) {
-    event.preventDefault();
-    const token = $('st-token').value.trim();
-    const problem = !token ? '토큰을 입력해 주세요.'
-      : !/^[\x21-\x7e]+$/.test(token) ? '토큰에는 영문·숫자·기호만 쓸 수 있습니다.'
-      : !lsSet(LS.token, token) ? '이 브라우저에는 토큰을 저장할 수 없습니다(개인정보 보호 모드인지 확인해 주세요).'
-      : '';
-    $('st-token-error').textContent = problem;
-    $('st-token-error').hidden = !problem;
-    if (problem) return;
-    state.token = token;
-    $('st-token').value = '';
-    $('st-notice').hidden = true;
-    renderTokenStatus();
-    toast('토큰을 저장했습니다.');
-  }
-
-  function clearToken() {
-    lsRemove(LS.token);
-    state.token = '';
-    renderTokenStatus();
-    toast('토큰을 지웠습니다.');
+  /** "이 기기에서 암호 지우기": 암호와 받아 둔 사본을 지우고 암호 화면으로 간다. 서버의 암호와 기록은 그대로다. */
+  function forgetPass() {
+    $('dlg-settings').close();
+    lock('이 기기에서 암호와 기록 사본을 지웠습니다. 다시 보려면 가족 암호를 입력해 주세요.');
   }
 
   /** 설정을 닫고 서버에서 전체를 다시 받는다(결과 안내가 설정 창에 가리지 않게). */
@@ -2581,7 +2752,7 @@
 
   function bindEvents() {
     const onClick = (id, handler) => $(id).addEventListener('click', handler);
-    const reToken = () => openSettings('토큰을 다시 입력한 뒤 닫고 저장을 다시 눌러 주세요.');
+    const rePass = () => { if (!state.token) openGate(); }; // 폼은 그대로 두고 암호만 다시 묻는다
     const keepWhileBusy = (dialogId, formState) => $(dialogId).addEventListener('cancel', (event) => { if (formState.busy) event.preventDefault(); });
 
     document.querySelectorAll('[data-tab]').forEach((btn) => btn.addEventListener('click', () => setTab(btn.dataset.tab)));
@@ -2591,7 +2762,7 @@
       renderTrips();
     }));
     onClick('btn-new-trip', () => openTripForm(null, null));
-    onClick('btn-settings', () => openSettings(''));
+    onClick('btn-settings', openSettings);
     onClick('banner-action', () => { if (bannerAction) bannerAction(); });
 
     $('search-input').addEventListener('input', renderSearchResults);
@@ -2624,7 +2795,7 @@
     $('tf-search').addEventListener('input', () => { showSearchNote('tf', ''); renderFormSearch(); });
     $('tf-search').addEventListener('keydown', (event) => onSearchEnter(event, $('tf-search'), addTripRegion));
     onClick('tf-cancel', () => $('dlg-trip').close());
-    onClick('tf-error-token', reToken);
+    onClick('tf-error-token', rePass);
     keepWhileBusy('dlg-trip', tripForm);
 
     $('place-form').addEventListener('submit', (event) => submitForm(event, 'pf', 'dlg-place', placeForm, readPlaceForm));
@@ -2636,7 +2807,7 @@
     $('pf-search').addEventListener('input', () => { showSearchNote('pf', ''); renderPlaceSearch(); });
     $('pf-search').addEventListener('keydown', (event) => onSearchEnter(event, $('pf-search'), pickPlaceRegion));
     onClick('pf-cancel', () => $('dlg-place').close());
-    onClick('pf-error-token', reToken);
+    onClick('pf-error-token', rePass);
     keepWhileBusy('dlg-place', placeForm);
 
     onClick('cf-ok', confirmDelete);
@@ -2647,8 +2818,12 @@
     onClick('cx-keep', resolveKeep);
     keepWhileBusy('dlg-conflict', conflict);
 
-    $('token-form').addEventListener('submit', saveToken);
-    onClick('st-token-clear', clearToken);
+    $('gate-form').addEventListener('submit', submitGate);
+    onClick('gate-toggle', () => showPass($('gate-pass').type === 'password'));
+    // 암호 화면은 Esc 로 닫히지 않는다. 그래도 닫혔다면(브라우저가 강제로 닫음) 암호가 없는 동안에는 다시 띄운다.
+    $('dlg-gate').addEventListener('cancel', (event) => event.preventDefault());
+    $('dlg-gate').addEventListener('close', () => { if (!state.token) openGate(); });
+    onClick('st-pass-clear', forgetPass);
     onClick('btn-refresh', refreshNow);
     onClick('st-export', exportJson);
     onClick('st-close', () => $('dlg-settings').close());
@@ -2659,8 +2834,14 @@
       setTimeout(() => { map.invalidateSize(); renderLabels(); }, 200);
     });
 
+    // 다른 탭에서 암호를 지우거나 바꾸면 따라간다. 뒤에 있던 탭은 알림을 놓칠 수 있어 다시 보일 때도 확인한다.
+    window.addEventListener('storage', (event) => {
+      if (event.key === null || event.key === LS.token || event.key === LS.apiBase) followSavedPass();
+    });
+
     // 다른 기기에서 바뀐 내용 받아오기: 탭이 다시 보일 때, 폼이 열려 있지 않으면 조용히 다시 받는다.
     document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') followSavedPass();
       const stale = Date.now() - state.lastSync >= SYNC_STALE_MS;
       if (document.visibilityState === 'visible' && map && stale && !isDialogOpen()) sync({ silent: !state.offline, announce: false });
     });
@@ -2699,10 +2880,20 @@
 
   async function init() {
     LEGACY_KEYS.forEach(lsRemove);
-    state.token = lsGet(LS.token) || '';
+    // 다른 사이트가 이 앱을 틀(iframe)에 넣어 누르게 만들지 못하게 한다(GitHub Pages 는 응답 헤더로 막을 수 없다). 로컬 개발은 그대로 둔다.
+    if (window.top !== window.self && !isLocalHost(window.location.hostname)) {
+      document.body.replaceChildren(h('p', 'empty', '이 페이지는 다른 사이트 안에서는 열 수 없습니다.'));
+      return;
+    }
+    state.token = readSavedPass();
+    state.tokenBase = state.token ? apiBase() : '';
+    state.tokenKept = !!state.token;
+    // 암호가 없는 기기에는 아무것도 남기지 않는다(공개로 쓰던 때에 받아 둔 사본, 다른 서버 주소의 암호 포함).
+    if (!state.token) { lsRemove(LS.token); lsRemove(LS.cache); }
     state.agg = computeAgg([]);
     buildStaticParts();
     bindEvents();
+    if (!state.token) openGate(); // 지도가 준비되기를 기다리지 않고 바로 묻는다
     const reload = () => window.location.reload();
     if (!window.L) { showBanner('지도 도구를 불러오지 못했습니다. 인터넷 연결을 확인해 주세요.', '다시 열기', reload); return; }
     const cityRows = fetchJson(DATA_URL.cities).catch(() => null); // 도시 목록은 없어도 되므로 기다리지 않고 실패도 넘긴다

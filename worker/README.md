@@ -2,6 +2,7 @@
 
 여행 기록 지도 앱의 저장 API. Cloudflare Workers + D1, 의존성 0.
 아이패드와 데스크톱이 같은 기록을 보도록 `data/places.json` 을 대신하는 서버다.
+**읽기와 쓰기 모두 가족 암호가 있어야 한다.** 암호는 하나이고, 아는 사람은 보기와 고치기를 모두 한다.
 
 | 파일 | 역할 |
 | --- | --- |
@@ -9,10 +10,57 @@
 | `schema.sql` | D1 스키마 (멱등) |
 | `wrangler.toml` | Worker·D1 바인딩 설정 |
 | `seed.mjs` | `data/places.json` → D1 일회성 시딩 |
-| `client-snippet.js` | `app.js` 에 옮겨 넣을 참고용 코드 (어디에서도 로드되지 않음) |
+| `client-snippet.js` | 앱을 서버에 처음 붙일 때 쓴 참고용 코드. 지금은 쓰이지 않고 가족 암호 규칙도 반영돼 있지 않다(실제 구현은 `app.js`) |
 | `.dev.vars.example` | 로컬 개발용 secret 파일 예시 |
 
 `wrangler` 는 전역 설치하지 않고 `npx wrangler@latest ...` 로 쓴다. 아래 명령은 모두 `worker/` 에서 실행한다.
+
+## 가족 암호
+
+서버의 secret `WRITE_TOKEN` 이 가족 암호다(이름은 쓰기 전용이던 때 그대로 두었다). 읽기와 쓰기 요청의 `Authorization: Bearer <암호>` 와 비교한다.
+
+### 암호 정하기
+
+- **12자 이상.** 길수록 좋다. 추측하기 어려운 **문장**을 권한다(낱말 서너 개를 이은 것. 가족 이름 · 생일 · 전화번호 · 주소는 피한다).
+- 한글 · 띄어쓰기 · 기호를 써도 된다. 앞뒤 공백은 떼고, 한글은 NFC 로 맞춰 비교하므로 맥에서 붙여 넣은 글자(자모가 풀린 것)도 같은 암호로 본다.
+  띄어쓰기와 대소문자는 구별한다.
+- 한글 암호는 기기마다 입력이 번거롭다. 암호 칸은 글자를 가리는 동안 영문 자판만 받으므로 "보기"를 켜고 적어야 한다.
+  영문 · 숫자로 된 문장이 실수가 적다.
+- 다른 서비스에서 쓰는 암호를 다시 쓰지 않는다. 가족에게는 말로 전하거나 믿을 수 있는 메신저로 보내고, 이 저장소와 문서에는 적지 않는다.
+
+### 암호 등록 · 바꾸기
+
+**사람이 직접** 터미널에서 실행하고, 프롬프트에 암호를 입력한다(명령 줄 인자나 파일에 적지 않는다 — 셸 기록에 남는다).
+
+```sh
+cd worker
+npx wrangler@latest secret put WRITE_TOKEN
+```
+
+- 실행하면 곧바로 바뀐다(다시 배포할 필요 없음). 옛 암호는 그 순간부터 통하지 않는다.
+- 각 기기의 앱은 다음에 서버에 닿을 때 401 을 받고, 그 기기의 암호와 기록 사본을 지운 뒤 암호 화면을 띄운다. 기기마다 새 암호를 한 번씩 넣는다.
+- 기기를 잃어버렸거나 암호가 새었다고 생각되면 바로 바꾼다.
+
+### 암호 추측 막기와 그 한계
+
+한 인터넷 주소(IP. IPv6 는 앞 64비트)에서 **틀린 암호**가 60초에 10번을 넘으면 그 주소의 요청을 60초쯤 `429` 로 거절한다(`Retry-After` 포함).
+맞는 암호로 온 요청과 암호를 아예 보내지 않은 요청은 세지 않는다. 그래서 평소에 쓰는 가족은 막히지 않는다.
+
+세는 곳은 둘이다.
+
+1. Cloudflare 의 rate limiting 바인딩(`wrangler.toml` 의 `[[ratelimits]]`, 코드에서는 `env.AUTH_LIMITER`). 틀린 요청마다 `limit()` 을 부른다.
+2. Worker 인스턴스의 메모리. 바인딩이 "넘었다"고 한 주소를 기억해 두었다가, 막힌 동안에는 **맞는 암호도** 거절한다
+   (바인딩에는 "세지 않고 물어보기"가 없어서, 이것이 없으면 막힌 뒤에도 맞는 추측은 통과한다). 바인딩이 없을 때는 메모리만으로 센다.
+
+한계 — 이 제한은 추측을 **느리게** 할 뿐이고, 기록을 지키는 것은 암호의 길이다.
+
+- 횟수는 **Cloudflare 지역(데이터센터)마다 따로** 세고, 지역 안에서도 조금 늦게 맞춰진다. 한도를 조금 넘는 요청이 통과할 수 있다.
+- 메모리는 인스턴스마다 따로이고 언제든 비워진다. 막힌 주소의 요청이 다른 인스턴스로 가면 맞는 암호는 통과할 수 있다.
+- 주소를 바꿔 가며(여러 IP) 시도하는 것은 막지 못한다. 한 주소로는 하루 약 1만 4천 번쯤 시도할 수 있다 — 12자 이상의 문장이면 의미 없는 횟수다.
+- 같은 인터넷 주소를 쓰는 사람(같은 와이파이, 통신사 공유 주소)이 틀린 암호를 되풀이하면 그 주소의 가족도 1분쯤 막힌다. 앱은 이때 암호를 지우지 않고 기다리라고 알린다.
+- 바인딩은 무료 요금제에서 쓸 수 있는지 공식 문서에 적혀 있지 않다(2026-12 확인: 요금제 제한 언급 없음, wrangler 4.36.0 이상 필요, `period` 는 10 또는 60).
+  `deploy` 가 바인딩 때문에 실패하면 `wrangler.toml` 의 `[[ratelimits]]` 블록(다섯 줄)을 지우고 다시 배포한다. 코드는 바인딩이 없어도 그대로 동작하고, 메모리로만 센다.
+- 엄격하게 막아야 하면 Durable Object 나 D1 에 실패 횟수를 적는 방식으로 바꿔야 한다.
 
 ## (a) 배포
 
@@ -22,15 +70,15 @@ cd worker
 # 1. Cloudflare 로그인 (브라우저가 열린다)
 npx wrangler@latest login
 
-# 2. D1 데이터베이스 생성 → 출력되는 database_id(UUID)를 복사
+# 2. D1 데이터베이스 생성 → 출력되는 database_id(UUID)를 복사   (이미 만들었으면 건너뛴다)
 npx wrangler@latest d1 create travel-log
 
-# 3. wrangler.toml 의 database_id 플레이스홀더를 2번의 UUID 로 교체 (에디터로 직접)
+# 3. wrangler.toml 의 database_id 를 2번의 UUID 로 교체 (에디터로 직접. 이미 들어 있으면 건너뛴다)
 
-# 4. 원격 D1 에 스키마 적용
+# 4. 원격 D1 에 스키마 적용 (멱등 — 다시 실행해도 된다)
 npx wrangler@latest d1 execute travel-log --remote --file schema.sql
 
-# 5. 쓰기 토큰 등록 — 프롬프트에 값을 붙여 넣는다 (값 생성 예: openssl rand -hex 32)
+# 5. 가족 암호 등록 — 사람이 직접 실행하고 프롬프트에 입력한다. 위의 "암호 정하기"를 따른다
 npx wrangler@latest secret put WRITE_TOKEN
 
 # 6. 배포 → https://travel-log-api.<계정-서브도메인>.workers.dev 주소가 출력된다
@@ -41,10 +89,32 @@ npx wrangler@latest deploy
 
 - `wrangler.toml` 의 `ALLOWED_ORIGINS` 에 사이트를 실제로 여는 origin 이 **정확히** 들어 있는지 확인한다
   (스킴·호스트·포트까지 일치, 경로와 끝 슬래시 없음). 바꿨으면 `deploy` 를 다시 한다.
-- 기존 데이터를 올리려면: `node seed.mjs --url https://travel-log-api.<...>.workers.dev --token <토큰>`
-  (셸 히스토리에 남기기 싫으면 `--token` 대신 환경변수 `TRAVEL_LOG_TOKEN`). 서버에 이미 장소가 있으면 `--force` 없이는 덮어쓰지 않는다.
-- 토큰은 이 README·`wrangler.toml`·`app.js` 어디에도 적지 않는다. 프런트에서는 기기마다 1회 입력해 `localStorage` 에 둔다(`client-snippet.js` 주석 참고).
-- 토큰 교체: 5번을 다시 실행하면 즉시 바뀐다. 각 기기에서 새 토큰을 다시 입력한다.
+- 기존 데이터를 올리려면: `TRAVEL_LOG_TOKEN='<가족 암호>' node seed.mjs --url https://travel-log-api.<...>.workers.dev`
+  (`--token` 인자로도 줄 수 있지만 셸 기록에 남는다). 서버에 이미 장소가 있으면 `--force` 없이는 덮어쓰지 않는다.
+- 암호는 이 README·`wrangler.toml`·`app.js` 어디에도 적지 않는다. 앱에서는 기기마다 1회 입력해 `localStorage` 에 둔다.
+
+### 배포 순서 (6단계: 공개 읽기 → 가족 암호)
+
+지금 운영 서버는 읽기가 공개(`PUBLIC_READ="true"`)로 배포돼 있다. **서버를 먼저, 앱을 나중에** 바꾼다.
+
+| 순서 | 그 사이에 생기는 일 |
+| --- | --- |
+| 서버 먼저(권장) | 서버를 배포한 순간부터 암호 없는 읽기가 401 이 된다. 아직 옛 앱을 열어 둔 기기는 기록을 받지 못하고 "서버에 연결하지 못해 저장된 사본을 보여 줍니다(읽기 전용)"가 뜬다. 새 앱을 올리고 새로고침하면 암호 화면이 나온다. 그동안 기록이 밖에 열려 있는 시간은 없다 |
+| 앱 먼저 | 새 앱은 암호를 보내므로 잘 동작하지만, 서버를 바꿀 때까지 **읽기가 계속 공개**다. 주소를 아는 사람은 암호 없이 기록을 읽는다 |
+
+순서:
+
+1. (암호를 새로 정할 때만) `npx wrangler@latest secret put WRITE_TOKEN` — 사람이 직접. 이미 등록한 값을 그대로 쓰면 건너뛴다.
+2. `npx wrangler@latest deploy` — `PUBLIC_READ="false"` 와 추측 제한이 함께 나간다.
+3. 확인: 암호 없이 읽으면 401 이어야 한다.
+   ```sh
+   curl -s -o /dev/null -w '%{http_code}\n' https://travel-log-api.<...>.workers.dev/api/places     # 401
+   ```
+   암호를 넣은 확인은 앱에서 한다(curl 에 암호를 적으면 셸 기록에 남는다).
+4. 앱을 GitHub Pages 에 올린다(상위 폴더 `README.md` 의 "GitHub Pages 배포").
+5. 기기마다 앱을 열어 암호를 넣는다.
+
+되돌리기: 앱에 문제가 있어 급히 예전처럼 열어야 하면 `wrangler.toml` 의 `PUBLIC_READ` 를 `"true"` 로 바꿔 `deploy` 한다(읽기만 공개로 돌아간다). 권하지 않는다.
 
 ## (b) 로컬 개발
 
@@ -52,31 +122,40 @@ Cloudflare 로그인 없이 된다. 로컬 D1 은 `worker/.wrangler/` 아래 sql
 
 ```sh
 cd worker
-cp .dev.vars.example .dev.vars        # WRITE_TOKEN 값을 임의 문자열로 바꾼다 (.gitignore 대상)
+cp .dev.vars.example .dev.vars        # WRITE_TOKEN 값을 로컬용 암호로 바꾼다 (.gitignore 대상. 운영 암호를 넣지 않는다)
 npx wrangler@latest d1 execute travel-log --local --file schema.sql
 npx wrangler@latest dev --port 8787   # http://localhost:8787
 ```
 
 ```sh
-curl http://localhost:8787/api/places
+curl http://localhost:8787/api/places                                               # 401 (암호 없음)
+curl http://localhost:8787/api/places -H "Authorization: Bearer <.dev.vars 의 값>"   # 200
 curl -X PUT http://localhost:8787/api/places \
   -H "Authorization: Bearer <.dev.vars 의 값>" -H "Content-Type: application/json" \
   -H "If-Match: 1" -d '{"places":[{"id":"p1","name":"성산일출봉"}]}'
 ```
 
 사이트는 평소처럼 `python3 -m http.server 4178` 로 띄운다. `http://localhost:4178` 은 `ALLOWED_ORIGINS` 에 이미 들어 있다
-(`http://127.0.0.1:4178` 로 열면 다른 origin 이라 CORS 에서 거부된다). 로컬 DB 를 초기화하려면 `.wrangler/` 를 지우고 스키마를 다시 적용한다.
+(`http://127.0.0.1:4178` 로 열면 다른 origin 이라 CORS 에서 거부된다). 앱이 이 로컬 서버를 쓰게 하는 법은 상위 폴더 `README.md` 의 "모의 서버"에 있다.
+영문·숫자 암호는 curl 에 그대로 적어도 되지만, 한글이나 띄어쓰기가 있으면 퍼센트 인코딩해서 보낸다(`node -p 'encodeURIComponent("암호")'`).
+`wrangler dev` 는 rate limiting 바인딩도 로컬에서 흉내 낸다. 로컬 DB 를 초기화하려면 `.wrangler/` 를 지우고 스키마를 다시 적용한다.
 
 ## (c) API
 
 | 메서드·경로 | 인증 | 요청 | 성공 응답 |
 | --- | --- | --- | --- |
-| `GET /api/places` | 없음(공개) | — | `200` `{version, updatedAt, places:[...]}` + `ETag: "<version>"` |
+| `GET /api/places` | Bearer | — | `200` `{version, updatedAt, places:[...]}` + `ETag: "<version>"` |
 | `PUT /api/places` | Bearer | `If-Match: <version>` **필수**, 본문 `{places:[...]}` | `200` 새 문서(전체 교체, version +1) |
 | `POST /api/places` | Bearer | 본문 = 장소 객체 1개. `If-Match` 선택 | `201`(추가) / `200`(수정) `{version, updatedAt, place}` |
 | `DELETE /api/places/:id` | Bearer | `If-Match` 선택 | `200` `{version, updatedAt, deleted}` |
 | `OPTIONS` (위 경로) | — | CORS 프리플라이트 | `204` |
 
+- 인증: `Authorization: Bearer <가족 암호>`. 값은 **앞뒤 공백 제거 → NFC → 퍼센트 인코딩**(`encodeURIComponent`)해서 보낸다.
+  서버는 풀어서 NFC 로 맞춘 뒤 secret(역시 앞뒤 공백 제거 + NFC)과 비교한다. 인코딩하지 않은 값도 그대로 비교해 주므로 영문·숫자 암호는 그냥 보내도 된다.
+  풀 수 없는 인코딩, 2048자를 넘는 값, `Bearer` 가 아닌 값은 모두 `401` 이다.
+- 인증은 본문을 읽거나 DB 를 보기 전에 한다. `409` 응답의 `current`(최신 문서 전체)도 인증을 통과한 요청에만 나간다.
+- 모든 응답은 `Cache-Control: no-store` 이고, CORS 헤더는 `401`·`429` 에도 붙는다(앱이 이유를 읽을 수 있게). `Retry-After` 는 CORS 로 노출한다.
+- 오류 문구와 로그에는 받은 암호나 헤더를 싣지 않는다.
 - `GET` 응답은 `data/places.json` 과 같은 모양이다. 단 `version` 의 의미가 다르다: 서버에서는 **쓰기마다 1씩 오르는 리비전**이다.
 - 장소 객체는 `id`(문자열 1~200자)만 검사하고 나머지 필드는 그대로 저장·반환한다. 필드 정리는 프런트의 `sanitizePlace()` 몫이다.
 - `If-Match` 는 `3`, `"3"` 둘 다 받는다. `POST`/`DELETE` 는 `If-Match` 를 보내면 검사하고, 안 보내면 무조건 적용한다(둘 다 version 은 오른다).
@@ -87,21 +166,22 @@ curl -X PUT http://localhost:8787/api/places \
 | 상태 | code | 언제 |
 | --- | --- | --- |
 | 400 | `invalid_json` / `invalid_body` / `invalid_place` / `duplicate_id` / `invalid_if_match` / `invalid_id` | 본문·헤더가 잘못됨 |
-| 401 | `unauthorized` | `Authorization: Bearer` 가 없거나 토큰 불일치 |
+| 401 | `unauthorized` | `Authorization: Bearer` 가 없거나 가족 암호가 맞지 않음(읽기 포함) |
 | 403 | `origin_not_allowed` | `Origin` 헤더가 `ALLOWED_ORIGINS` 에 없음 (프리플라이트 포함) |
 | 404 | `not_found` / `place_not_found` | 없는 경로 / 삭제할 id 없음 |
 | 405 | `method_not_allowed` | 경로는 맞지만 메서드가 다름 (`Allow` 헤더 참고) |
 | 409 | `version_conflict` | `If-Match` 가 현재 version 과 다름. 본문 `current` 에 서버의 최신 문서가 들어 있다 |
 | 413 | `place_too_large` / `too_many_places` / `body_too_large` | 장소 1개 16KB, 전체 5000개, 본문 8MB 초과 |
 | 428 | `if_match_required` | `PUT` 에 `If-Match` 없음 |
+| 429 | `too_many_attempts` | 한 주소에서 틀린 암호가 60초에 10번을 넘음. `Retry-After`(초) 뒤에 다시. 막힌 동안에는 맞는 암호도 거절 |
 | 500 | `internal_error` | 서버 내부 오류 (상세는 `npx wrangler@latest tail` 로그에만 남는다) |
-| 503 | `not_configured` | `WRITE_TOKEN` secret 미설정 — 이 상태에서는 쓰기를 전부 거부한다 |
+| 503 | `not_configured` | `WRITE_TOKEN` secret 미설정 — 이 상태에서는 읽기와 쓰기를 전부 거부한다 |
 
 ### 동시 수정(409)이 동작하는 방식
 
 아이패드와 데스크톱이 둘 다 version 5 를 보고 있다가 각각 저장하면, 먼저 도착한 쪽만 성공(→6)하고 나중 쪽은 409 를 받는다.
 version 비교는 쓰기와 같은 D1 batch(트랜잭션) 안에서 이뤄지므로 두 요청이 동시에 들어와도 하나만 통과한다.
-409 를 받은 프런트는 `current` 를 사용자에게 보여 주고 "내 것으로 덮어쓰기 / 서버 것 받기"를 고르게 한다(`client-snippet.js` 에 예시).
+409 를 받은 프런트는 `current` 를 사용자에게 보여 주고 "내 것으로 덮어쓰기 / 서버 것 받기"를 고르게 한다(`app.js` 의 `runWrite()`).
 
 ## (d) 무료 한도와 이 앱의 사용량
 
@@ -109,7 +189,7 @@ Cloudflare 무료 플랜(작성 시점 기준 — 수치는 바뀔 수 있으니
 
 | 항목 | 무료 한도 | 이 앱 |
 | --- | --- | --- |
-| Workers 요청 | 하루 100,000건 | 두 사람이 두 기기에서 쓰면 하루 수십~수백 건 |
+| Workers 요청 | 하루 100,000건 | 두 사람이 두 기기에서 쓰면 하루 수십~수백 건. 암호 없이 온 요청과 막힌(429) 요청도 이 수에 들어간다 |
 | D1 저장 용량 | 5GB | 장소 1개 ≈ 0.3~0.5KB. 상한 5000개를 다 채워도 약 2MB |
 | D1 행 읽기 | 하루 500만 행 | `GET` 1회 = 장소 수 + 2행. 500곳이면 하루 약 1만 번 읽을 수 있다 |
 | D1 행 쓰기 | 하루 10만 행 | `POST`/`DELETE` 는 3행 안팎. 500곳 전체 `PUT` 은 약 1000행(삭제+삽입) → 하루 100번 |
@@ -119,13 +199,14 @@ Cloudflare 무료 플랜(작성 시점 기준 — 수치는 바뀔 수 있으니
 장소가 수백 곳으로 늘어난 뒤에도 매번 전체 `PUT` 을 한다면 그때 `POST`/`DELETE`(장소 1개 단위)로 바꾸면 된다.
 한도를 넘으면 과금되는 것이 아니라 그날 요청이 실패(자정 UTC 에 초기화)할 뿐이다.
 
-## (e) GET 을 비공개로 바꾸기
+## (e) 읽기 공개 여부 (`PUBLIC_READ`)
 
-기본값은 읽기 공개다 — API 주소를 아는 사람은 누구나 장소 목록(좌표·메모 포함)을 볼 수 있다. CORS 는 브라우저만 막을 뿐 `curl` 은 막지 못한다.
-비공개로 하려면 `wrangler.toml` 의 `[vars]` 에서 `PUBLIC_READ = "false"` 로 바꾸고 `npx wrangler@latest deploy` 를 다시 하면 된다.
-그러면 `GET` 도 쓰기와 같은 `Authorization: Bearer <WRITE_TOKEN>` 을 요구하고, 없으면 401 을 돌려준다.
-프런트에서는 `client-snippet.js` 의 `loadPlaces()` 가 `apiRequest('GET', '/api/places', undefined, { Authorization: 'Bearer ' + getApiToken() })` 로 헤더를 실어 보내도록 한 줄만 바꾸면 되고,
-`seed.mjs` 는 이미 `GET` 에도 토큰을 보낸다. 읽기 전용 토큰을 따로 두고 싶다면 `requireAuth()` 에 `READ_TOKEN` secret 비교를 하나 더 추가한다.
+기본은 **비공개**다. `GET` 도 쓰기와 같은 `Authorization: Bearer <가족 암호>` 를 요구하고, 없으면 401 을 돌려준다.
+CORS 는 브라우저만 막을 뿐 `curl` 은 막지 못하므로, 기록을 지키는 것은 이 인증이다.
+
+- `wrangler.toml` 의 `PUBLIC_READ` 가 **정확히 `"true"`** 일 때만 `GET` 을 암호 없이 연다. 줄이 없거나, 비었거나, `"True"`·`"1"` 같은 다른 값이면 비공개다.
+- `WRITE_TOKEN` secret 이 없으면 `PUBLIC_READ` 와 상관없이 읽기와 쓰기를 모두 503 으로 거부한다.
+- 보기만 하는 암호를 따로 두고 싶다면 `requireAuth()` 에 `READ_TOKEN` secret 비교를 하나 더 넣고, 쓰기 요청에는 `WRITE_TOKEN` 만 받게 고친다.
 
 ## (f) 왜 JSON 블롭 스키마인가, 나중에 어떻게 승격하나
 

@@ -501,8 +501,31 @@ input[type="date"].input { -webkit-appearance: none; appearance: none; min-width
 .conflict-diff__title { font-weight: 600; color: var(--ink-soft); }
 .conflict-diff li { margin-top: 4px; overflow-wrap: anywhere; white-space: pre-wrap; }
 .notice { margin-top: 10px; padding: 10px 12px; font-size: 14px; color: #22475a; background: var(--accent-soft); border-radius: var(--radius); }
-.token-status { margin-bottom: 6px; font-size: 14px; color: var(--ink); font-variant-numeric: tabular-nums; }
-#st-token-clear { margin-top: 8px; }
+.pass-status { margin-bottom: 8px; font-size: 14px; color: var(--ink); }
+
+/* ---------- 가족 암호 입력 화면: 화면 전체를 덮는다. 카드는 가운데에 두고, 낮은 화면(폰 가로)에서는 안에서 스크롤된다 ---------- */
+
+.gate {
+  position: fixed; inset: 0; width: 100%; height: 100%; max-width: none; max-height: none; margin: 0;
+  padding: max(16px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right))
+           max(16px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
+  color: var(--ink); background: var(--paper); border: 0;
+  overflow-y: auto; overscroll-behavior: contain;
+}
+.gate[open] { display: flex; }
+.gate::backdrop { background: var(--paper); }
+.gate__card {
+  width: min(400px, 100%); margin: auto; padding: 24px 20px 20px;
+  background: var(--surface); border-radius: 16px; box-shadow: var(--shadow);
+}
+.gate__title { font-size: 21px; font-weight: 800; overflow-wrap: anywhere; }
+.gate__note { margin: 6px 0 16px; font-size: 15px; color: var(--ink-soft); overflow-wrap: anywhere; }
+.gate__submit { width: 100%; margin-top: 16px; }
+@media (orientation: landscape) and (max-height: 500px) {
+  .gate__card { padding: 14px 18px; }
+  .gate__note { margin-bottom: 8px; }
+  .gate__submit { margin-top: 10px; }
+}
 
 .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
 .chip {

@@ -13,9 +13,21 @@ database_id = "2ebe7258-f98b-42d4-b16d-d37a34ef2c83"
 [vars]
 # CORS 허용 origin (쉼표 구분, 정확히 일치하는 것만 허용). 경로나 끝 슬래시를 붙이지 않는다.
 ALLOWED_ORIGINS = "https://hataejun.github.io,http://localhost:4178"
-# "false" 로 바꾸면 GET /api/places 도 Bearer 토큰을 요구한다.
-PUBLIC_READ = "true"
+# 가족만 보기: 정확히 "true" 일 때만 GET /api/places 를 암호 없이 연다. 그 밖의 값이나 빈 값은 비공개다.
+PUBLIC_READ = "false"
 
-# WRITE_TOKEN 은 여기에 쓰지 않는다(vars 는 평문으로 저장소·대시보드에 노출된다).
+# 암호 추측 막기: 한 주소에서 틀린 암호가 60초에 10번을 넘으면 그 주소를 잠시 막는다(429).
+# 틀린 암호를 보낸 요청만 센다. 횟수는 Cloudflare 지역(데이터센터)마다 따로 세고 조금 늦게 맞춰진다.
+# 값은 src/index.js 의 AUTH_FAIL_LIMIT · AUTH_WINDOW_SECONDS 와 맞춘다. period 는 10 또는 60 만 된다.
+# namespace_id 는 이 계정 안에서 겹치지 않는 양의 정수(문자열)이면 된다. wrangler 4.36.0 이상이 필요하다.
+[[ratelimits]]
+name = "AUTH_LIMITER"
+namespace_id = "1001"
+
+  [ratelimits.simple]
+  limit = 10
+  period = 60
+
+# WRITE_TOKEN(가족 암호)은 여기에 쓰지 않는다(vars 는 평문으로 저장소·대시보드에 노출된다).
 #   배포:  npx wrangler@latest secret put WRITE_TOKEN
 #   로컬:  .dev.vars 파일 (WRITE_TOKEN=...) — .gitignore 대상

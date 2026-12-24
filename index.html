@@ -2,6 +2,12 @@
 <html lang="ko">
 <head>
 <meta charset="utf-8">
+<!-- 스크립트와 연결 대상을 필요한 곳으로만 묶는다: 이 사이트, unpkg 의 Leaflet 1.9.4, 저장 서버, 로컬 개발용 저장 서버.
+     Leaflet 이 요소에 직접 스타일을 넣으므로 style-src 에는 'unsafe-inline' 을 둔다. 저장 서버 주소를 바꾸면 connect-src 도 함께 고친다. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' https://unpkg.com/leaflet@1.9.4/dist/; style-src 'self' 'unsafe-inline' https://unpkg.com/leaflet@1.9.4/dist/; img-src 'self' data: https://unpkg.com/leaflet@1.9.4/dist/; connect-src 'self' https://travel-log-api.ddoddo.workers.dev http://localhost:8787; base-uri 'none'; form-action 'none'">
+<!-- 가족만 보는 앱: 검색 엔진에 잡히지 않게 하고, 밖으로 나가는 요청에 이 주소를 알리지 않는다 -->
+<meta name="robots" content="noindex, nofollow, noarchive">
+<meta name="referrer" content="no-referrer">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#ffffff">
 <title>도윤이 가족 여행 기록</title>
@@ -248,7 +254,7 @@
 
     <div id="tf-error" class="form-error" role="alert" hidden>
       <span id="tf-error-text"></span>
-      <button type="button" id="tf-error-token" class="btn btn--small" hidden>토큰 다시 입력</button>
+      <button type="button" id="tf-error-token" class="btn btn--small" hidden>암호 다시 입력</button>
     </div>
 
     <div class="modal__actions modal__actions--sticky">
@@ -319,7 +325,7 @@
 
     <div id="pf-error" class="form-error" role="alert" hidden>
       <span id="pf-error-text"></span>
-      <button type="button" id="pf-error-token" class="btn btn--small" hidden>토큰 다시 입력</button>
+      <button type="button" id="pf-error-token" class="btn btn--small" hidden>암호 다시 입력</button>
     </div>
 
     <div class="modal__actions modal__actions--sticky">
@@ -364,20 +370,12 @@
 <dialog id="dlg-settings" class="modal" aria-labelledby="st-title">
   <div class="modal__body">
     <h2 id="st-title" class="modal__title">설정</h2>
-    <p id="st-notice" class="notice" hidden></p>
-
-    <form id="token-form" class="field" novalidate>
-      <label class="field__label" for="st-token">쓰기 토큰</label>
-      <p id="st-token-status" class="token-status"></p>
-      <div class="inline">
-        <input type="password" id="st-token" class="input" autocomplete="off" autocapitalize="off" spellcheck="false"
-               placeholder="토큰 붙여넣기">
-        <button type="submit" class="btn btn--primary">저장</button>
-      </div>
-      <button type="button" id="st-token-clear" class="btn btn--danger btn--small" hidden>저장된 토큰 지우기</button>
-      <p id="st-token-error" class="form-error" role="alert" hidden></p>
-      <span class="field__note">토큰은 이 기기의 브라우저에만 저장됩니다. 토큰이 없으면 보기만 할 수 있습니다.</span>
-    </form>
+    <div class="field">
+      <span class="field__label">가족 암호</span>
+      <p id="st-pass-status" class="pass-status"></p>
+      <button type="button" id="st-pass-clear" class="btn btn--danger">이 기기에서 암호 지우기</button>
+      <span class="field__note">암호와 이 기기에 받아 둔 기록 사본을 지우고 암호 입력 화면으로 돌아갑니다. 서버의 기록과 다른 기기는 그대로입니다. 함께 쓰는 기기에서 본 뒤에 눌러 주세요.</span>
+    </div>
 
     <div class="field">
       <span class="field__label">최신 기록 받기</span>
@@ -395,6 +393,25 @@
       <button type="button" id="st-close" class="btn">닫기</button>
     </div>
   </div>
+</dialog>
+
+<!-- 가족 암호 입력: 화면 전체를 덮는다. 암호가 확인되기 전에는 뒤의 앱에 기록이 없다 -->
+<dialog id="dlg-gate" class="gate" aria-labelledby="gate-title">
+  <form id="gate-form" class="gate__card" method="post" action="#" novalidate>
+    <h2 id="gate-title" class="gate__title">도윤이 가족 여행 기록</h2>
+    <p id="gate-note" class="gate__note"></p>
+    <!-- 비밀번호 관리자가 이 암호를 저장할 때 붙일 이름(화면에는 보이지 않는다) -->
+    <input type="text" name="username" class="visually-hidden" value="가족" autocomplete="username" tabindex="-1" aria-hidden="true" readonly>
+    <label class="field__label" for="gate-pass">가족 암호</label>
+    <div class="inline">
+      <input type="password" id="gate-pass" name="password" class="input" autocomplete="current-password"
+             autocapitalize="off" autocorrect="off" spellcheck="false" maxlength="200" enterkeyhint="go">
+      <button type="button" id="gate-toggle" class="btn" aria-label="암호 보기">보기</button>
+    </div>
+    <span class="field__note">한글이 들어간 암호는 "보기"를 누른 뒤에 입력해 주세요.</span>
+    <p id="gate-error" class="form-error" role="alert" hidden></p>
+    <button type="submit" id="gate-submit" class="btn btn--primary gate__submit">열기</button>
+  </form>
 </dialog>
 
 <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>

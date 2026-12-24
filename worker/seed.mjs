@@ -2,11 +2,12 @@
 /**
  * data/places.json → D1 일회성 시딩 스크립트 (의존성 0, Node 18+)
  *
- *   node seed.mjs --url https://travel-log-api.<계정>.workers.dev --token <WRITE_TOKEN>
+ *   TRAVEL_LOG_TOKEN='<가족 암호>' node seed.mjs --url https://travel-log-api.<계정>.workers.dev
  *
  * 옵션:
  *   --url    API 주소 (끝의 /api/places 는 붙이지 않는다)
- *   --token  WRITE_TOKEN. 셸 히스토리에 남기기 싫으면 환경변수 TRAVEL_LOG_TOKEN 으로 줘도 된다.
+ *   --token  가족 암호(WRITE_TOKEN). 셸 기록에 남으므로 환경변수 TRAVEL_LOG_TOKEN 으로 주는 쪽을 권한다.
+ *            한글·띄어쓰기가 있어도 된다. 앱과 같은 규칙(앞뒤 공백 제거 → NFC → 퍼센트 인코딩)으로 보낸다.
  *   --file   읽을 파일 (기본: ../data/places.json)
  *   --force  서버에 이미 장소가 있어도 덮어쓴다 (기본: 중단)
  *
@@ -37,7 +38,7 @@ async function main() {
   const args = parseArgs(process.argv.slice(2));
   const token = args.token || process.env.TRAVEL_LOG_TOKEN;
   if (!args.url || !token) {
-    console.error('사용법: node seed.mjs --url <API> --token <TOKEN> [--file <경로>] [--force]');
+    console.error("사용법: TRAVEL_LOG_TOKEN='<가족 암호>' node seed.mjs --url <API> [--file <경로>] [--force]");
     process.exit(2);
   }
   const here = path.dirname(fileURLToPath(import.meta.url));
@@ -48,7 +49,8 @@ async function main() {
   if (!local || !Array.isArray(local.places)) throw new Error(file + ': places 배열이 없습니다.');
   console.log('읽음: ' + file + ' (장소 ' + local.places.length + '개)');
 
-  const auth = { Authorization: 'Bearer ' + token };
+  // 헤더에는 한글을 그대로 실을 수 없다. 서버가 풀 수 있게 앱과 같은 규칙으로 바꿔 보낸다.
+  const auth = { Authorization: 'Bearer ' + encodeURIComponent(token.trim().normalize('NFC')) };
   const getRes = await fetch(endpoint, { headers: auth });
   const current = await readJson(getRes);
   if (!getRes.ok) throw new Error('GET 실패 (HTTP ' + getRes.status + '): ' + (current.error || ''));
