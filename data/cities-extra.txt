@@ -1,0 +1,192 @@
+# Natural Earth 도시 자료를 보완하는 목록. 손으로 고치는 파일이다. 고친 뒤 tools/build-cities.js 를 다시 돌린다.
+#
+# + 나라코드 | 이름 | 영어 이름 | 위도 | 경도 | 다른 이름들(쉼표)     … 자료에 없는 여행지를 더한다
+# = 나라코드 | 자료의 영어 이름 | 화면에 보일 이름(비우면 그대로) | 다른 이름들   … 자료에 있는 도시의 이름을 고치거나 검색어를 더한다
+#
+#   같은 영어 이름이 여럿이면 영어 이름 뒤에 @번호를 붙여 고른다(번호는 스크립트가 알려 준다).
+#
+# 한 번 배포한 뒤에는 + 줄의 나라코드와 영어 이름을 바꾸지 않는다. 기록에 남는 도시 번호가 여기서 만들어진다.
+# 섬이나 넓은 관광지의 위치는 대략 한가운데다.
+
+# ---- 일본 ----
++ JP | 오키나와 | Okinawa | 26.50 | 127.93 | 오키나와섬
++ JP | 홋카이도 | Hokkaido | 43.40 | 142.90 | 북해도
++ JP | 벳푸 | Beppu | 33.28 | 131.49 |
++ JP | 유후인 | Yufuin | 33.26 | 131.36 |
++ JP | 하코네 | Hakone | 35.23 | 139.10 |
++ JP | 나라 | Nara | 34.69 | 135.80 |
++ JP | 닛코 | Nikko | 36.75 | 139.60 |
++ JP | 가마쿠라 | Kamakura | 35.32 | 139.55 | 카마쿠라
++ JP | 가와구치코 | Kawaguchiko | 35.50 | 138.76 | 후지산
++ JP | 이시가키 | Ishigaki | 24.40 | 124.18 | 이시가키지마
++ JP | 미야코지마 | Miyakojima | 24.80 | 125.30 | 미야코섬
++ JP | 후라노 | Furano | 43.34 | 142.38 |
++ JP | 비에이 | Biei | 43.59 | 142.46 |
++ JP | 노보리베쓰 | Noboribetsu | 42.45 | 141.15 | 노보리베츠
++ JP | 니세코 | Niseko | 42.80 | 140.69 |
++ JP | 가루이자와 | Karuizawa | 36.35 | 138.60 | 카루이자와
++ JP | 아타미 | Atami | 35.10 | 139.07 |
++ JP | 대마도 | Tsushima | 34.40 | 129.33 | 쓰시마, 쓰시마섬
++ JP | 시라카와고 | Shirakawago | 36.26 | 136.91 |
++ JP | 다카야마 | Takayama | 36.14 | 137.25 |
++ JP | 구라시키 | Kurashiki | 34.59 | 133.77 |
++ JP | 히메지 | Himeji | 34.82 | 134.69 |
++ JP | 이토시마 | Itoshima | 33.56 | 130.20 |
++ JP | 다자이후 | Dazaifu | 33.51 | 130.52 |
++ JP | 아소 | Aso | 32.95 | 131.12 | 아소산
++ JP | 이부스키 | Ibusuki | 31.25 | 130.63 |
+= JP | Tokyo | 도쿄 | 동경, 토쿄
+= JP | Osaka | | 유니버설 스튜디오 재팬
+= JP | Kyoto | | 쿄토
+= JP | Kobe | | 코베
+= JP | Kitakyushu | | 키타큐슈, 고쿠라
+= JP | Kumamoto | | 쿠마모토
+= JP | Kagoshima | | 카고시마
+= JP | Kanazawa | | 카나자와
+= JP | Matsuyama | | 마츠야마
+= JP | Takamatsu | | 다카마츠, 타카마츠
+= JP | Matsumoto | | 마츠모토
+
+# ---- 중국 · 대만 · 몽골 ----
++ CN | 장자제 | Zhangjiajie | 29.12 | 110.48 | 장가계
++ TW | 지우펀 | Jiufen | 25.11 | 121.84 |
++ TW | 단수이 | Tamsui | 25.17 | 121.45 |
++ TW | 컨딩 | Kenting | 21.95 | 120.80 |
++ MN | 테를지 | Terelj | 47.98 | 107.45 | 테렐지
+= CN | Shanghai | | 상해
+= CN | Beijing | | 북경
+= CN | Qingdao | | 청도
+= CN | Xian | | 서안
+= CN | Hangzhou | | 항주
+= CN | Suzhou @1159149145 | | 소주
+= CN | Dalian | | 대련
+= CN | Shenzhen | | 심천
+= CN | Guilin | | 계림
+= CN | Yanji | | 연길
+= CN | Weihai | | 위해
+= CN | Chongqing | | 중경
+= CN | Tianjin | | 천진
+= CN | Shenyeng | | 심양
+= CN | Sanya | | 하이난
+= TW | Taipei | | 타이페이
+= TW | Hualien | | 화련
+
+# ---- 동남아시아 ----
++ VN | 호이안 | Hoi An | 15.88 | 108.33 |
++ VN | 푸꾸옥 | Phu Quoc | 10.23 | 103.98 | 푸꾸옥섬, 푸쿠옥
++ VN | 무이네 | Mui Ne | 10.93 | 108.28 |
++ TH | 파타야 | Pattaya | 12.93 | 100.89 |
++ TH | 코사무이 | Ko Samui | 9.51 | 100.02 | 꼬사무이, 사무이
++ TH | 피피섬 | Ko Phi Phi | 7.74 | 98.77 |
++ TH | 카오락 | Khao Lak | 8.65 | 98.26 |
++ TH | 빠이 | Pai | 19.36 | 98.44 |
++ PH | 보라카이 | Boracay | 11.97 | 121.92 |
++ PH | 보홀 | Bohol | 9.85 | 124.14 |
++ PH | 팔라완 | Palawan | 9.84 | 118.60 |
++ PH | 엘니도 | El Nido | 11.20 | 119.42 |
++ PH | 코론 | Coron | 12.00 | 120.20 |
++ PH | 클락 | Clark | 15.18 | 120.56 | 클라크
++ PH | 수빅 | Subic | 14.82 | 120.28 | 수비크
++ ID | 발리 | Bali | -8.41 | 115.19 | 발리섬
++ ID | 우붓 | Ubud | -8.51 | 115.26 |
++ ID | 롬복 | Lombok | -8.60 | 116.32 | 길리
++ ID | 바탐 | Batam | 1.07 | 104.03 |
++ ID | 빈탄 | Bintan | 1.10 | 104.48 |
++ ID | 라부안바조 | Labuan Bajo | -8.49 | 119.89 | 코모도
++ MY | 랑카위 | Langkawi | 6.36 | 99.80 |
++ MY | 페낭 | Penang | 5.39 | 100.25 |
++ LA | 방비엥 | Vang Vieng | 18.92 | 102.45 |
++ MM | 바간 | Bagan | 21.17 | 94.87 |
+= VN | Nha Trang | 나트랑 | 냐짱, 나짱
+= VN | Ho Chi Minh City | 호찌민 | 호치민, 사이공
+= VN | Hong Gai | 하롱 | 할롱, 하롱베이
+= VN | Qui Nhon | | 퀴논
+= VN | Quang Ngai | 꽝응아이 |
+= TH | Phuket | 푸켓 | 푸껫
+= TH | Krabi | | 크라비
+= PH | San Pablo | 산파블로 |
+= PH | Cebu | | 막탄
+= ID | Denpasar | | 덴파사
+= ID | Yogyakarta | | 족자카르타
+= MY | Malacca | 말라카 | 믈라카
+= KH | Siem Reap | 시엠레아프 | 씨엠립, 시엠립, 앙코르와트
+
+# ---- 남태평양 · 호주 · 뉴질랜드 · 인도양 ----
++ GU | 투몬 | Tumon | 13.51 | 144.80 |
++ MP | 사이판 | Saipan | 15.19 | 145.75 |
++ MP | 티니안 | Tinian | 15.00 | 145.63 |
++ MP | 로타 | Rota | 14.15 | 145.21 |
++ PF | 보라보라 | Bora Bora | -16.50 | -151.74 |
++ AU | 울루루 | Uluru | -25.34 | 131.04 |
++ AU | 태즈메이니아 | Tasmania | -42.00 | 146.60 |
++ NZ | 테카포 | Tekapo | -44.00 | 170.48 |
++ NZ | 밀퍼드사운드 | Milford Sound | -44.67 | 167.93 | 밀포드사운드
+= NZ | Queenstown | | 퀸즈타운
+
+# ---- 미국 · 캐나다 · 중남미 ----
++ US | 하와이 | Hawaii | 20.80 | -156.60 | 하와이 제도
++ US | 마우이 | Maui | 20.80 | -156.33 |
++ US | 빅아일랜드 | Big Island | 19.60 | -155.52 | 하와이섬
++ US | 카우아이 | Kauai | 22.05 | -159.53 |
++ US | 그랜드캐니언 | Grand Canyon | 36.06 | -112.14 | 그랜드캐년
++ US | 요세미티 | Yosemite | 37.75 | -119.59 |
++ US | 옐로스톤 | Yellowstone | 44.60 | -110.50 |
++ US | 세도나 | Sedona | 34.87 | -111.76 |
++ US | 산타모니카 | Santa Monica | 34.02 | -118.49 |
++ US | 애너하임 | Anaheim | 33.84 | -117.91 |
++ US | 알래스카 | Alaska | 64.20 | -150.00 |
++ CA | 휘슬러 | Whistler | 50.12 | -122.95 |
++ CA | 나이아가라폭포 | Niagara Falls | 43.09 | -79.08 | 나이아가라
++ PE | 마추픽추 | Machu Picchu | -13.16 | -72.55 |
+= US | Honolulu | | 하와이, 와이키키, 오아후
+= US | Los Angeles | | 엘에이, 로스엔젤레스
+= MX | Mazatlan @1159150755 | |
+= US | New York | | 맨해튼
+= US | San Diego | | 샌디에고
+= US | Washington, D.C. | | 워싱턴디씨
+
+# ---- 유럽 ----
++ FR | 몽생미셸 | Mont Saint-Michel | 48.64 | -1.51 |
++ FR | 콜마르 | Colmar | 48.08 | 7.36 |
++ FR | 샤모니 | Chamonix | 45.92 | 6.87 |
++ FR | 아를 | Arles | 43.68 | 4.63 |
++ FR | 칸 | Cannes | 43.55 | 7.02 | 깐느
++ IT | 포지타노 | Positano | 40.63 | 14.49 |
++ IT | 아말피 | Amalfi | 40.64 | 14.60 |
++ IT | 소렌토 | Sorrento | 40.63 | 14.38 |
++ IT | 폼페이 | Pompei | 40.75 | 14.50 |
++ IT | 카프리 | Capri | 40.55 | 14.24 |
++ IT | 친퀘테레 | Cinque Terre | 44.13 | 9.72 |
++ IT | 돌로미티 | Dolomites | 46.41 | 11.84 |
++ IT | 시칠리아 | Sicily | 37.60 | 14.10 |
++ CH | 인터라켄 | Interlaken | 46.69 | 7.86 |
++ CH | 그린델발트 | Grindelwald | 46.62 | 8.04 |
++ CH | 체르마트 | Zermatt | 46.02 | 7.75 |
++ CH | 몽트뢰 | Montreux | 46.43 | 6.91 |
++ AT | 할슈타트 | Hallstatt | 47.56 | 13.65 |
++ CZ | 체스키크룸로프 | Cesky Krumlov | 48.81 | 14.32 |
++ DE | 퓌센 | Fussen | 47.57 | 10.70 |
++ DE | 로텐부르크 | Rothenburg | 49.38 | 10.18 |
++ GB | 코츠월드 | Cotswolds | 51.85 | -1.80 |
++ GB | 스카이섬 | Isle of Skye | 57.30 | -6.25 |
++ ES | 론다 | Ronda | 36.74 | -5.17 |
++ ES | 마요르카 | Mallorca | 39.62 | 2.98 |
++ ES | 이비사 | Ibiza | 38.98 | 1.43 | 이비자
++ ES | 테네리페 | Tenerife | 28.29 | -16.60 |
++ PT | 신트라 | Sintra | 38.80 | -9.38 |
++ GR | 산토리니 | Santorini | 36.40 | 25.44 |
++ GR | 미코노스 | Mykonos | 37.45 | 25.37 |
++ GR | 크레타 | Crete | 35.22 | 24.90 |
++ HR | 플리트비체 | Plitvice | 44.88 | 15.61 |
++ TR | 카파도키아 | Cappadocia | 38.64 | 34.83 | 괴레메
++ TR | 파묵칼레 | Pamukkale | 37.92 | 29.12 |
+= IT | Venice | | 베니스
+= IT | Florence | | 플로렌스
+= AT | Vienna | | 비엔나
+= BE | Brugge | 브뤼헤 | 브뤼허, 브뤼주
+
+# ---- 중동 · 아프리카 ----
++ EG | 다합 | Dahab | 28.50 | 34.51 |
++ JO | 페트라 | Petra | 30.32 | 35.45 |
+= KW | Kuwait City | 쿠웨이트시티 |
+= TZ | Zanzibar | 잔지바르 |

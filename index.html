@@ -58,7 +58,7 @@
 
       <div class="search">
         <label class="field__label search__label" for="search-input">지역 검색</label>
-        <input type="search" id="search-input" class="input" placeholder="지역 검색 (예: 제천, 수원, 일본)"
+        <input type="search" id="search-input" class="input" placeholder="지역 검색 (예: 제천, 일본, 오사카)"
                autocomplete="off" autocorrect="off" spellcheck="false" enterkeyhint="search">
         <ul id="search-results" class="search__results" hidden></ul>
       </div>
@@ -83,6 +83,12 @@
       <button type="button" id="region-back" class="btn btn--quiet back-btn"></button>
       <h2 id="region-name" class="detail__name"></h2>
       <p id="region-summary" class="detail__summary"></p>
+
+      <!-- 해외: 도시를 적은 기록이 있을 때만 -->
+      <div id="region-cities-box" hidden>
+        <div class="section-head"><h3 class="section-title">다녀온 도시 <span id="region-city-count" class="count"></span></h3></div>
+        <ul id="region-cities" class="cities"></ul>
+      </div>
 
       <div class="section-head">
         <h3 class="section-title">여행 <span id="region-trip-count" class="count"></span></h3>
@@ -208,7 +214,7 @@
 
     <div class="field">
       <label class="field__label" for="tf-search">다녀온 지역 <span id="tf-region-count" class="count"></span></label>
-      <input type="search" id="tf-search" class="input" placeholder="지역 이름으로 찾아 담기 (예: 속초, 일본)"
+      <input type="search" id="tf-search" class="input" placeholder="지역 이름으로 찾아 담기 (예: 속초, 오사카)"
              autocomplete="off" autocorrect="off" spellcheck="false" enterkeyhint="search">
       <ul id="tf-results" class="search__results" hidden></ul>
       <span id="tf-search-note" class="field__note" aria-live="polite" hidden></span>
@@ -272,7 +278,7 @@
     <div class="field" id="pf-search-field">
       <label class="field__label" for="pf-search">지역</label>
       <p id="pf-region" class="picked" aria-live="polite" hidden></p>
-      <input type="search" id="pf-search" class="input" placeholder="지역 이름으로 찾아 고르기 (예: 속초, 일본)"
+      <input type="search" id="pf-search" class="input" placeholder="지역 이름으로 찾아 고르기 (예: 속초, 오사카)"
              autocomplete="off" autocorrect="off" spellcheck="false" enterkeyhint="search">
       <ul id="pf-results" class="search__results" hidden></ul>
       <span id="pf-search-note" class="field__note" aria-live="polite" hidden></span>
@@ -281,6 +287,7 @@
     <div class="field" id="pf-city-field">
       <label class="field__label" for="pf-city">도시 (선택)</label>
       <input type="text" id="pf-city" class="input" maxlength="40" autocomplete="off" placeholder="비워 두면 나라 단위로 기록됩니다">
+      <div id="pf-city-help"></div>
       <div id="pf-city-chips" class="chips" hidden></div>
     </div>
 
