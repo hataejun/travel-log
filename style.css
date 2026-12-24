@@ -1,6 +1,7 @@
 /* ==========================================================================
    도윤이 가족 여행 기록 — style.css
    넓은 화면(≥ 900px)은 왼쪽 지도 + 오른쪽 패널. 좁은 화면은 지도 탭이 지도 + 아래 시트, 여행 탭과 장소 탭은 목록만.
+   폰 가로(낮고 넓은 화면)는 지도 탭이 왼쪽 지도 + 오른쪽 목록.
    ========================================================================== */
 
 :root {
@@ -32,11 +33,17 @@
 
 html, body { height: 100%; margin: 0; }
 
+/* 버튼을 빠르게 두 번 눌러도 페이지가 확대되지 않게 한다(두 손가락으로 벌려 확대하는 것은 그대로 된다).
+   지도는 Leaflet 이 손가락을 직접 다루므로 두 번 톡 눌러 확대하는 것이 그대로다. 끝까지 스크롤해도 페이지가 튕기지 않게 한다. */
+html { touch-action: manipulation; overflow: hidden; overscroll-behavior: none; }
+
+/* 높이는 주소창이 나오고 들어감에 따라 바뀌는 실제 보이는 높이(dvh). dvh 를 모르는 브라우저는 위의 100% 를 쓴다. */
 body {
   display: flex;
   flex-direction: column;
   height: 100dvh;
   overflow: hidden;
+  overscroll-behavior: none;
   font-family: var(--font);
   font-size: 15px;
   line-height: 1.5;
@@ -80,6 +87,8 @@ ul { list-style: none; }
   border: 1px solid var(--line-strong); border-radius: var(--radius);
 }
 .input--compact { width: auto; padding-right: 8px; }
+/* 클래스 없이 만든 입력 칸이 생겨도 16px 아래로 내려가지 않게 */
+input, select, textarea { font-size: 16px; }
 textarea.input { resize: vertical; min-height: 84px; }
 input[type="date"].input { -webkit-appearance: none; appearance: none; min-width: 0; }
 
@@ -135,7 +144,8 @@ input[type="date"].input { -webkit-appearance: none; appearance: none; min-width
 
 .banner {
   flex: none; display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 6px 12px;
-  padding: 8px 14px; font-size: 14px; color: #6f4f0d; background: #fdf3dc; border-bottom: 1px solid #ecdcb4;
+  padding: 8px max(14px, env(safe-area-inset-right)) 8px max(14px, env(safe-area-inset-left));
+  font-size: 14px; color: #6f4f0d; background: #fdf3dc; border-bottom: 1px solid #ecdcb4;
 }
 
 /* ---------- 레이아웃 ---------- */
@@ -147,6 +157,7 @@ input[type="date"].input { -webkit-appearance: none; appearance: none; min-width
 
 .panel {
   flex: 1; min-height: 0; overflow-y: auto; -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain; /* 목록 끝에서 더 밀어도 페이지나 지도가 따라 움직이지 않게 */
   padding: 14px max(14px, env(safe-area-inset-right)) calc(20px + env(safe-area-inset-bottom)) max(14px, env(safe-area-inset-left));
   background: var(--surface);
   border-radius: 16px 16px 0 0;
@@ -162,7 +173,7 @@ input[type="date"].input { -webkit-appearance: none; appearance: none; min-width
   .layout { flex-direction: row; }
   .map-wrap { flex: 1; min-width: 0; }
   .panel {
-    flex: 0 0 380px; padding: 18px 18px 24px;
+    flex: 0 0 380px; padding: 18px max(18px, env(safe-area-inset-right)) calc(24px + env(safe-area-inset-bottom)) 18px;
     border-radius: 0; border-left: 1px solid var(--line); box-shadow: none;
   }
   .view-detail { animation: none; }
@@ -178,6 +189,29 @@ input[type="date"].input { -webkit-appearance: none; appearance: none; min-width
 @media (max-width: 599px) {
   .map-wrap { flex-basis: 40%; min-height: 200px; }
   .panel { padding-top: 10px; }
+}
+
+/* 폰 가로(낮고 넓은 화면): 머리글을 한 줄로 낮추고, 지도 탭은 지도와 목록을 좌우로 나눈다.
+   여행 탭과 장소 탭은 위의 규칙대로 목록이 화면을 다 쓴다(폭이 900px 을 넘는 큰 폰은 지도가 함께 보인다). */
+@media (orientation: landscape) and (max-height: 500px) {
+  .topbar {
+    grid-template-columns: minmax(0, auto) auto minmax(0, 1fr) auto auto; column-gap: 8px;
+    grid-template-areas: "title tabs . new settings";
+    padding-top: calc(3px + env(safe-area-inset-top)); padding-bottom: 3px;
+  }
+  .topbar__title { font-size: 15px; }
+  .banner { padding-top: 2px; padding-bottom: 2px; }
+  .layout { flex-direction: row; }
+  .map-wrap { flex: 1 1 0; min-width: 0; min-height: 0; }
+  .panel {
+    flex: 0 0 44%; min-width: 280px; max-width: 380px;
+    padding: 8px max(12px, env(safe-area-inset-right)) calc(12px + env(safe-area-inset-bottom)) 12px;
+    border-radius: 0; border-left: 1px solid var(--line); box-shadow: none;
+  }
+  .view-detail { animation: none; }
+}
+@media (orientation: landscape) and (max-height: 500px) and (max-width: 899px) {
+  .layout:not([data-screen="map"]) .panel { flex: 1; max-width: none; border-left: 0; }
 }
 
 @media (prefers-reduced-motion: reduce) { .view-detail { animation: none; } }
@@ -234,6 +268,9 @@ input[type="date"].input { -webkit-appearance: none; appearance: none; min-width
 
 .modes { position: absolute; top: 10px; right: 10px; z-index: 1000; }
 
+/* 폰 가로에서는 지도 왼쪽이 노치 쪽이다. 확대 버튼과 범례를 노치 안쪽으로 들인다. */
+.leaflet-left .leaflet-control { margin-left: max(10px, env(safe-area-inset-left)); }
+
 /* 마우스를 올린 지역의 한 줄 요약: 둥근 알약 모양의 반투명 띠 */
 .hover-pill {
   position: absolute; top: 14px; left: 50%; transform: translateX(-50%); z-index: 1000;
@@ -245,9 +282,9 @@ input[type="date"].input { -webkit-appearance: none; appearance: none; min-width
 }
 
 .legend {
-  position: absolute; left: 10px; bottom: 10px; z-index: 1000;
+  position: absolute; left: max(10px, env(safe-area-inset-left)); bottom: 10px; z-index: 1000;
   display: flex; flex-wrap: wrap; align-items: center; gap: 2px 12px;
-  max-width: calc(100% - 20px); padding: 5px 10px; font-size: 12px; color: var(--ink-soft);
+  max-width: calc(100% - 10px - max(10px, env(safe-area-inset-left))); padding: 5px 10px; font-size: 12px; color: var(--ink-soft);
   background: rgba(255, 255, 255, .88); border-radius: 12px;
   pointer-events: none;
 }
@@ -256,8 +293,14 @@ input[type="date"].input { -webkit-appearance: none; appearance: none; min-width
 .legend__swatch--line { border: 1px solid #b9b4a8; }
 .legend__num { color: var(--ink-soft); font-variant-numeric: tabular-nums; }
 
-@media (max-width: 599px) {
+/* 폭이 좁은 지도(폰 세로, 폰 가로의 왼쪽 지도): 범례를 출처 줄 위로 올려 서로 겹치지 않게 한다.
+   범례가 차지하는 높이는 app.js 의 padOf 가 재서 전체 보기의 아래 여백으로 쓴다. */
+@media (max-width: 599px), (orientation: landscape) and (max-height: 500px) {
   .legend { bottom: 26px; }
+}
+/* 아주 좁은 폰: 범례가 한 줄에 들어가게 조금 줄인다 */
+@media (max-width: 359px) {
+  .legend { gap: 2px 8px; padding: 4px 8px; font-size: 11px; }
 }
 
 /* ---------- 패널: 통계 · 검색 · 목록 ---------- */
@@ -271,8 +314,8 @@ input[type="date"].input { -webkit-appearance: none; appearance: none; min-width
 .progress { height: 6px; margin-top: 6px; background: #e6e2d9; border-radius: 999px; overflow: hidden; }
 .progress__bar { height: 100%; width: 0; background: #2f8a6c; border-radius: 999px; transition: width .3s; }
 
-/* 폰: 통계를 낮은 한 줄로 줄여 다녀온 지역 목록이 먼저 보이게 한다 */
-@media (max-width: 599px) {
+/* 폰(세로와 가로 모두): 통계를 낮은 한 줄로 줄여 다녀온 지역 목록이 먼저 보이게 한다 */
+@media (max-width: 599px), (orientation: landscape) and (max-height: 500px) {
   .stats { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0 12px; padding: 6px 12px; background: var(--paper); border-radius: var(--radius); }
   .stat, .stat--wide { display: flex; align-items: baseline; gap: 5px; padding: 0; background: none; }
   .stat dt, .stat dd { font-size: 13px; }
@@ -321,6 +364,23 @@ input[type="date"].input { -webkit-appearance: none; appearance: none; min-width
 .section-head + .cities { margin-top: 8px; }
 .city__name { font-weight: 600; }
 .city__meta { color: var(--ink-soft); font-size: 13px; }
+
+/* ---------- 시·도 화면: 시·군 고르기 버튼 ---------- */
+
+.sido-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(96px, 1fr)); gap: 6px; margin-top: 12px; }
+.sido-btn {
+  display: flex; align-items: center; justify-content: center; gap: 4px;
+  width: 100%; min-height: 44px; padding: 6px 8px;
+  font: inherit; font-size: 15px; color: var(--ink); line-height: 1.25;
+  background: var(--surface); border: 1px solid var(--line-strong); border-radius: var(--radius); cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+.sido-btn:hover { background: #f4f2ee; }
+.sido-btn__name { overflow-wrap: anywhere; }
+/* 다녀온 곳: 바탕색과 함께 ✓ 와 굵은 글자로도 구별한다 */
+.sido-btn.is-visited { font-weight: 700; color: #164a3d; background: #e3f1e8; border-color: #8fc0a5; }
+.sido-btn.is-visited:hover { background: #d6eadd; }
+.sido-btn__mark { flex: none; }
 
 /* ---------- 여행 목록 · 장소 목록(한 줄의 모양이 같다) ---------- */
 
@@ -387,9 +447,11 @@ input[type="date"].input { -webkit-appearance: none; appearance: none; min-width
 /* ---------- 모달(dialog). 닫힌 dialog 가 보이지 않도록 dialog 자체에는 display 를 주지 않는다 ---------- */
 
 .modal {
-  width: min(460px, calc(100vw - 24px)); max-height: calc(100dvh - 24px);
+  width: min(460px, calc(100vw - 24px));
+  max-height: calc(100% - 24px); max-height: calc(100dvh - 24px); /* dvh 를 모르는 브라우저는 앞의 값 */
   padding: 0; color: var(--ink); background: var(--surface);
   border: 0; border-radius: 16px; box-shadow: var(--shadow); overflow-y: auto;
+  overscroll-behavior: contain; /* 폼 끝에서 더 밀어도 뒤 화면이 따라 스크롤되지 않게 */
 }
 .modal--narrow { width: min(380px, calc(100vw - 24px)); }
 .modal::backdrop { background: rgba(25, 30, 35, .40); }
@@ -415,6 +477,19 @@ input[type="date"].input { -webkit-appearance: none; appearance: none; min-width
   .modal__body--sticky { padding-bottom: 0; }
   .modal__actions--sticky { padding-bottom: calc(14px + env(safe-area-inset-bottom)); }
   .modal__actions .btn { flex: 1; }
+}
+
+/* 폰 가로(낮은 화면): 대화상자가 화면 높이를 거의 다 쓰고, 여백을 줄여 내용이 더 보이게 한다.
+   내용은 대화상자 안에서 스크롤되고, 저장·취소 줄은 아래에 붙어 있다. */
+@media (orientation: landscape) and (max-height: 500px) {
+  .modal, .modal--narrow {
+    max-height: calc(100% - 8px - env(safe-area-inset-bottom));
+    max-height: calc(100dvh - 8px - env(safe-area-inset-bottom));
+  }
+  .modal__body { padding-top: 12px; }
+  .modal__body .field { margin-top: 10px; }
+  .modal__actions { margin-top: 12px; }
+  .modal__actions--sticky { margin-top: 10px; padding-top: 6px; padding-bottom: 8px; }
 }
 
 .form-error {

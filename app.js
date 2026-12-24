@@ -45,6 +45,12 @@
   const FOCUS_PAD = { topLeft: [48, 48], bottomRight: [48, 48] };
   const FOCUS_PAD_LOW = { topLeft: [24, 68], bottomRight: [24, 60] }; // 낮은 지도(폰): 위쪽 국내·세계 버튼과 아래쪽 범례를 피한다
   const LOW_MAP_PX = 400;
+  const LEGEND_GAP = 4;          // 범례 위로 띄우는 간격
+  const AUTO_VIEW_MS = 700;      // 앱이 지도를 맞춘 뒤 이 시간 안에 시작된 확대·축소는 앱이 한 것으로 본다(맞추는 애니메이션)
+  const TAP_WAIT_MS = 280;       // 손가락으로 누른 뒤 고르기까지 기다리는 시간. 그 안에 한 번 더 누르면 두 번 톡(지도 확대)이다
+  const TAP_NEAR_PX = 16;        // 손가락이 빈 곳을 눌렀을 때 이 거리 안에서 가장 가까운 지역을 고른다
+  const TAP_SLOP_PX = 10;        // 누른 채 이보다 많이 움직였으면 끌기로 본다
+  const BIG_ENOUGH_PX = 32;      // 화면에서 짧은 변이 이만큼 되는 시·군은 시·도를 거치지 않고 바로 고른다
   const SEAM_PX = 2.5;           // 강조된 지역의 채움 테두리 굵기(채움 가장자리로 밑선이 비치지 않게)
   const LABEL_PX = 12;
   const HOVER_LABEL_PX = 14;
@@ -59,6 +65,7 @@
   const TOAST_MS = 2600;
   const MEMO_PREVIEW = 120;      // 충돌 창에 보여 줄 메모 길이
   const CAN_HOVER = window.matchMedia('(hover: hover)').matches;
+  const COARSE = window.matchMedia('(pointer: coarse)').matches; // 주 입력 장치가 손가락인 기기
   const KEPT_TEXT = '다른 기기의 내용을 그대로 두었습니다.';
 
   /* ========== 유틸 ========== */
@@ -177,6 +184,7 @@
     tab: 'map',          // 'map' | 'trips' | 'places'
     mode: 'kr',          // 'kr' | 'world'
     selected: null,      // 선택된 지역(region 객체)
+    sido: '',            // 시·군을 고르고 있는 시·도(손가락으로 시·도를 먼저 눌렀을 때). 지역 상세에서는 비어 있다
     tripId: '',          // 상세를 보고 있는 여행
     placeId: '',         // 상세를 보고 있는 장소
     trail: [],           // 지금 상세까지 거쳐 온 화면들(뒤로 갈 곳은 맨 끝). 목록에서는 비어 있다
@@ -198,7 +206,12 @@
   };
 
   const regions = { kr: new Map(), world: new Map() }; // key → region
+  const sidos = new Map();                             // 시·도 이름 → 그 시·도의 지역들
   let sidoLabels = [];                                 // 낮은 줌에서 쓰는 시도 이름표 후보
+  let paintedSido = '';                                // 지도에 윤곽을 그려 둔 시·도
+  let labelSido = '';                                  // 이름표를 놓을 때의 시·도
+  let viewTouched = false;                             // 앱이 맞춘 뒤로 사용자가 지도를 직접 옮기거나 확대했는가
+  let autoUntil = 0;                                   // 이 시각까지의 확대·축소는 앱이 맞추는 중인 것
   let map = null;
   let labelLayer = null;
   let cityLayer = null;
@@ -741,8 +754,12 @@
       ? [sum(main, (p) => p.lat * p.area) / region.area, sum(main, (p) => p.lng * p.area) / region.area]
       : [main[0].lat, main[0].lng];
     region.bounds = region.scope === 'kr' ? boundsOf(main) : growBounds(region.parts);
-    delete region.pieces;
-    delete region.parts;
+    delete region.pieces; // parts(모든 조각의 윤곽과 범위)는 남긴다. 손가락이 누른 점에서 가까운 지역을 찾는 데 쓴다
+  }
+
+  /** 시·도별 지역 묶음. 지역이 하나뿐인 시·도(서울, 세종 등)도 들어 있다. */
+  function buildSidos() {
+    regions.kr.forEach((region) => { (sidos.get(region.sido) || sidos.set(region.sido, []).get(region.sido)).push(region); });
   }
 
   function median(values) {
@@ -778,9 +795,7 @@
    * 자리마다 그 밑에 깔리는 지역을 함께 둔다(이름표 글자색을 그 지역의 채움색에 맞춘다).
    */
   function buildSidoLabels(geojson) {
-    const groups = new Map();
-    regions.kr.forEach((r) => { (groups.get(r.sido) || groups.set(r.sido, []).get(r.sido)).push(r); });
-    return Array.from(groups, ([name, list]) => {
+    return Array.from(sidos, ([name, list]) => {
       const city = regions.kr.get(name);
       // key 를 지역과 같게 두어, 도시에 마우스를 올리면 새 이름표를 겹치지 않고 이 이름표가 굵어진다
       if (city) {
@@ -811,13 +826,24 @@
     layers.kr = buildLayer('kr', geo.kr);
     layers.world = buildLayer('world', geo.world);
     map.on('zoomend', renderMarks);
+    map.on('click', onMapClick);
+    map.on('dblclick', cancelTap);
+    // 사용자가 직접 끌거나 확대했는지 적어 둔다. 앱이 맞추는 중의 확대·축소는 세지 않는다.
+    map.on('dragstart', () => { viewTouched = true; cancelTap(); });
+    map.on('zoomstart', () => { if (Date.now() > autoUntil) { viewTouched = true; cancelTap(); } });
     // 숨겨져 있던 지도(좁은 화면의 여행 탭·장소 탭)가 다시 보이면 크기가 0 에서 바뀐다. 이때는 화면을 새로 맞춘다.
     // 숨은 사이에 국내/세계가 바뀌었을 수 있으므로 확대·이동 제한부터 다시 건다(국내의 제한이 남으면 일본이 다 들어오지 않는다).
+    // 보이는 채로 크기만 바뀌면(안내 띠, 기기 회전, 주소창) 지금 화면에 맞게 다시 맞춘다 — 낮아진 지도에서 제주가 범례에 가리지 않게.
+    // 사용자가 직접 옮기거나 확대한 화면은 건드리지 않는다.
     map.on('resize', (event) => {
-      if (event.oldSize.x && event.oldSize.y) { updateZoomLimits(); return; }
-      fitModeView();
-      focusMap();
+      if (!event.oldSize.x || !event.oldSize.y) { fitModeView(); focusMap(); return; }
+      if (!mapVisible()) return;
+      updateZoomLimits();
+      if (!viewTouched) focusMap(true);
     });
+    watchPointer();
+    // 창 크기는 그대로인데 지도 칸만 바뀌는 경우(안내 띠가 뜨고 사라질 때 등)도 알아챈다.
+    if (window.ResizeObserver) new window.ResizeObserver(() => map.invalidateSize()).observe($('map'));
   }
 
   function buildLayer(scope, geojson) {
@@ -833,7 +859,7 @@
         layer.on({
           mouseover: () => onRegionOver(region),
           mouseout: () => onRegionOut(region),
-          click: () => selectRegion(region, false),
+          click: (event) => onShapeClick(region, event),
         });
       },
     });
@@ -867,25 +893,46 @@
     const selected = shown && state.selected === region;
     const hover = shown && state.hover === region;
     const marked = shown && state.highlight.has(region);
+    const inSido = shown && !!state.sido && region.sido === state.sido;
     const fill = fillOf(region, hover).color;
     const base = { fillColor: fill, fillOpacity: 1, color: COLOR.line, weight: 0.7 };
     region.layers.forEach((layer) => layer.setStyle(base));
     if (!selected && !hover && !marked) {
-      if (region.overlay) region.overlay.lines.concat(region.overlay.caps).forEach((shape) => shape.remove());
+      if (inSido) {
+        // 고르고 있는 시·도: 같은 덧그림으로 윤곽을 두르되, 채움의 테두리는 보통 경계선으로 두어 안쪽 시·군 경계가 보이게 한다.
+        // 위아래 순서는 raiseMarks 가 시·도 전체를 한꺼번에 맞춘다.
+        const group = overlayOf(region);
+        group.lines.forEach((line) => line.setStyle({ color: COLOR.selectedLine, weight: 4.5 + SEAM_PX }).addTo(map));
+        group.caps.forEach((cap) => cap.setStyle({ fillColor: fill, color: COLOR.line, weight: 0.7 }).addTo(map));
+      } else if (region.overlay) {
+        region.overlay.lines.concat(region.overlay.caps).forEach((shape) => shape.remove());
+      }
       return;
     }
     const outline = { color: hover && !selected ? COLOR.hoverLine : COLOR.selectedLine, weight: (selected ? 6 : 4.5) + SEAM_PX };
     const overlay = overlayOf(region);
     overlay.lines.forEach((line) => line.setStyle(outline).addTo(map).bringToFront());
-    overlay.caps.forEach((cap) => cap.setStyle({ fillColor: fill, color: fill }).addTo(map).bringToFront());
+    overlay.caps.forEach((cap) => cap.setStyle({ fillColor: fill, color: fill, weight: SEAM_PX }).addTo(map).bringToFront());
   }
 
-  /** 선택된 지역의 테두리는 언제나 맨 위에 둔다(hover 강조가 그 위로 올라가지 않게). */
-  function raiseSelected() { if (state.selected) paintRegion(state.selected); }
+  /**
+   * 강조의 위아래 순서를 맞춘다.
+   * 고르고 있는 시·도는 선을 모두 올린 뒤 채움을 모두 올린다 — 안쪽 경계의 굵은 선이 이웃 시·군의 채움에 덮여 바깥 윤곽만 남는다.
+   * 그 위에 hover, 맨 위에 선택된 지역(hover 강조가 선택 테두리 위로 올라가지 않게).
+   */
+  function raiseMarks() {
+    if (state.sido && state.mode === 'kr') {
+      const plain = sidos.get(state.sido).filter((region) => region.overlay && region !== state.hover);
+      plain.forEach((region) => region.overlay.lines.forEach((line) => line.bringToFront()));
+      plain.forEach((region) => region.overlay.caps.forEach((cap) => cap.bringToFront()));
+      if (state.hover) paintRegion(state.hover);
+    }
+    if (state.selected) paintRegion(state.selected);
+  }
 
   function paintAllRegions() {
     regions[state.mode].forEach(paintRegion);
-    raiseSelected();
+    raiseMarks();
   }
 
   /** 열려 있는 상세의 지역들을 강조한다. 목록이면 아무것도 강조하지 않는다. */
@@ -894,8 +941,12 @@
     const changed = Array.from(state.highlight).concat(Array.from(next));
     state.highlight = next;
     if (!map) return;
+    if (paintedSido !== state.sido) { // 고르고 있는 시·도가 바뀌었으면 앞 시·도와 새 시·도를 다시 칠한다
+      [paintedSido, state.sido].filter(Boolean).forEach((name) => changed.push(...sidos.get(name)));
+      paintedSido = state.sido;
+    }
     changed.forEach(paintRegion);
-    raiseSelected();
+    raiseMarks();
   }
 
   function modeBounds() { return layers[state.mode].getBounds(); }
@@ -906,17 +957,41 @@
     return size.x > 0 && size.y > 0;
   }
 
+  function isLowMap() { return map.getSize().y < LOW_MAP_PX; }
+
+  /**
+   * 지도를 맞출 때의 가장자리 여백. 아래쪽은 범례와 출처 줄이 실제로 차지하는 만큼 넓힌다
+   * (폭이 좁은 지도에서는 범례가 두 줄이 되어, 정해 둔 값으로는 제주가 범례에 가린다).
+   */
+  function padOf(base) {
+    const legend = $('legend'), box = $('map');
+    if (!legend.getBoundingClientRect) return base;
+    const rect = legend.getBoundingClientRect();
+    const taken = rect.height ? Math.ceil(box.getBoundingClientRect().bottom - rect.top) + LEGEND_GAP : 0;
+    const bottom = Math.max(base.bottomRight[1], Math.min(taken, Math.floor(map.getSize().y / 2)));
+    return { topLeft: base.topLeft, bottomRight: [base.bottomRight[0], bottom] };
+  }
+
+  /** 앱이 지도를 맞추기 시작한다: 사용자가 손댄 표시를 지우고, 곧 이어질 확대·축소를 앱이 한 것으로 친다. */
+  function autoView() {
+    viewTouched = false;
+    autoUntil = Date.now() + AUTO_VIEW_MS;
+  }
+
   function updateZoomLimits() {
     if (!mapVisible()) return;
     map.setMinZoom(0);
-    const pad = L.point(FIT_PAD.topLeft).add(FIT_PAD.bottomRight);
+    const fitPad = padOf(FIT_PAD);
+    const pad = L.point(fitPad.topLeft).add(fitPad.bottomRight);
     wholeZoom = map.getBoundsZoom(modeBounds(), false, pad);
     map.setMinZoom(wholeZoom - 0.25); // 전체 보기보다 조금만 더 축소 가능
   }
 
   function setMode(mode) {
-    const stale = [state.hover, state.selected].filter(Boolean).concat(Array.from(state.highlight));
+    const stale = [state.hover, state.selected].filter(Boolean).concat(Array.from(state.highlight), state.sido ? sidos.get(state.sido) : []);
     if (state.selected && state.selected.scope !== mode) { state.selected = null; state.trail = []; } // 그 모드의 전체 목록으로
+    if (state.sido && mode !== 'kr') { state.sido = ''; state.trail = []; }
+    cancelTap();
     state.mode = mode;
     state.hover = null;
     stale.forEach(paintRegion); // 앞 모드에 남은 강조 테두리를 치운다
@@ -929,15 +1004,17 @@
     renderAll();
   }
 
-  /** 현재 모드의 전체 지도가 화면에 들어오게 맞춘다(모드 전환, 목록으로 돌아올 때, 기기 회전 때). */
+  /** 현재 모드의 전체 지도가 화면에 들어오게 맞춘다(모드 전환, 목록으로 돌아올 때, 지도 크기가 바뀔 때). */
   function fitModeView() {
     if (!mapVisible()) return;
+    autoView();
+    const pad = padOf(FIT_PAD);
     // 앞 모드의 제한을 먼저 풀고 → 화면을 맞춘 뒤 → 새 제한을 건다.
     // (제한부터 걸면 Leaflet 이 줌 애니메이션을 시작해, 방금 맞춘 화면을 애니메이션이 끝나며 되돌린다.)
     // 이동 한계(maxBounds)는 넉넉히 준다. 좁으면 낮은 지도에서 방금 맞춘 화면이 한계 안으로 밀려 제주가 범례에 가린다.
     const bounds = modeBounds();
     map.setMinZoom(0).setMaxZoom(MAP_RULES.kr.maxZoom).setMaxBounds(null);
-    map.fitBounds(bounds, { animate: false, paddingTopLeft: FIT_PAD.topLeft, paddingBottomRight: FIT_PAD.bottomRight });
+    map.fitBounds(bounds, { animate: false, paddingTopLeft: pad.topLeft, paddingBottomRight: pad.bottomRight });
     map.setMaxBounds(bounds.pad(0.5)).setMaxZoom(MAP_RULES[state.mode].maxZoom);
     updateZoomLimits();
   }
@@ -953,17 +1030,35 @@
     return [[s, w], [n, e]];
   }
 
-  /** 지역들과 도시들이 모두 보이게 지도를 옮긴다(하와이 여행이면 미국 본토와 하와이가 함께). */
-  function fitRegions(list, cityList) {
-    const pad = map.getSize().y < LOW_MAP_PX ? FOCUS_PAD_LOW : FOCUS_PAD;
-    map.fitBounds(focusBounds(list, cityList), { maxZoom: MAP_RULES[state.mode].focusZoom, paddingTopLeft: pad.topLeft, paddingBottomRight: pad.bottomRight });
+  /** 범위가 화면에 들어오게 지도를 옮긴다. still 이면 애니메이션 없이(지도 크기가 바뀌어 다시 맞출 때). */
+  function fitView(bounds, base, still) {
+    const pad = padOf(base);
+    const options = { maxZoom: MAP_RULES[state.mode].focusZoom, paddingTopLeft: pad.topLeft, paddingBottomRight: pad.bottomRight };
+    if (still) options.animate = false;
+    autoView();
+    map.fitBounds(bounds, options);
   }
 
-  /** 지금 화면에 맞게 지도를 맞춘다: 상세면 그 상세의 지역들, 목록이면 전체 보기. */
-  function focusMap() {
+  /** 지역들과 도시들이 모두 보이게 지도를 옮긴다(하와이 여행이면 미국 본토와 하와이가 함께). */
+  function fitRegions(list, cityList, still) {
+    fitView(focusBounds(list, cityList), isLowMap() ? FOCUS_PAD_LOW : FOCUS_PAD, still);
+  }
+
+  /**
+   * 시·도 하나가 화면에 차게 맞춘다. 낮은 지도(폰)에서는 시·군이 조금이라도 크게 보이도록 전체 보기와 같은 좁은 여백을 쓴다
+   * (귀퉁이의 시·군이 국내·세계 버튼이나 확대 버튼 밑에 들어갈 수 있다. 그런 곳은 패널의 시·군 버튼으로 고른다).
+   */
+  function fitSido(name, still) {
+    fitView(focusBounds(sidos.get(name), []), isLowMap() ? FIT_PAD : FOCUS_PAD, still);
+  }
+
+  /** 지금 화면에 맞게 지도를 맞춘다: 상세면 그 상세의 지역들, 시·도 화면이면 그 시·도, 목록이면 전체 보기. */
+  function focusMap(still) {
     if (!map || !mapVisible()) return;
     const list = screenRegions().filter((region) => region.scope === state.mode);
-    if (list.length) fitRegions(list, state.mode === 'world' ? screenCities() : []); else fitModeView();
+    if (list.length) fitRegions(list, state.mode === 'world' ? screenCities() : [], still);
+    else if (state.sido && state.mode === 'kr') fitSido(state.sido, still);
+    else fitModeView();
   }
 
   /* ========== 화면 이동 (탭 · 지역 상세 · 여행 상세 · 장소 상세) ========== */
@@ -976,6 +1071,7 @@
     if (currentTrip()) return 'trip';
     if (currentPlace()) return 'place';
     if (state.selected) return 'region';
+    if (state.sido) return 'sido';
     return state.tab === 'map' ? 'home' : state.tab;
   }
 
@@ -995,12 +1091,13 @@
     return found.filter(Boolean);
   }
 
-  // 화면 하나 = { tab, region, tripId, placeId }. 셋 다 비어 있으면 그 탭의 목록이다.
+  // 화면 하나 = { tab, region, tripId, placeId, sido }. 넷 다 비어 있으면 그 탭의 목록이다.
+  // sido 만 있으면 그 시·도의 시·군을 고르는 화면이다(손가락으로 시·도를 먼저 눌렀을 때).
   // 상세에서 다른 상세를 열 때마다 보던 화면을 state.trail 에 쌓고, 뒤로 가면 하나씩 꺼낸다.
 
-  function currentScreen() { return { tab: state.tab, region: state.selected, tripId: state.tripId, placeId: state.placeId }; }
-  function listScreen(tab) { return { tab: tab, region: null, tripId: '', placeId: '' }; }
-  function sameScreen(a, b) { return a.region === b.region && a.tripId === b.tripId && a.placeId === b.placeId; }
+  function currentScreen() { return { tab: state.tab, region: state.selected, tripId: state.tripId, placeId: state.placeId, sido: state.sido }; }
+  function listScreen(tab) { return { tab: tab, region: null, tripId: '', placeId: '', sido: '' }; }
+  function sameScreen(a, b) { return a.region === b.region && a.tripId === b.tripId && a.placeId === b.placeId && a.sido === b.sido; }
 
   /** 화면이 가리키는 여행이나 장소가 아직 있는가(다른 기기에서 지웠을 수 있다) */
   function screenExists(screen) {
@@ -1013,7 +1110,7 @@
     $('layout').dataset.screen = state.tab;
     markPressed('tab', state.tab);
     if (map) map.invalidateSize();
-    if (map && state.mode === 'world') renderMarks(); // 보고 있는 상세의 도시를 강조한다
+    if (map && (state.mode === 'world' || labelSido !== state.sido)) renderMarks(); // 보고 있는 상세의 도시, 고르고 있는 시·도의 이름표
     renderPanel();
     $('panel').scrollTop = 0;
   }
@@ -1022,17 +1119,29 @@
   function matchMode() {
     const list = screenRegions();
     if (list.length && !list.some((region) => region.scope === state.mode)) setMode(list[0].scope);
+    else if (state.sido && state.mode !== 'kr') setMode('kr');
   }
 
   function showScreen(screen, moveMap) {
-    Object.assign(state, { tab: screen.tab, selected: screen.region, tripId: screen.tripId, placeId: screen.placeId });
+    cancelTap();
+    Object.assign(state, { tab: screen.tab, selected: screen.region, tripId: screen.tripId, placeId: screen.placeId, sido: screen.sido });
     matchMode();
     showView();
     if (moveMap) focusMap();
   }
 
   /**
-   * 상세 화면을 연다. 보던 화면을 이력에 쌓되, 지역에서 다른 지역으로 옮겨 가는 것은 쌓지 않는다.
+   * 보던 화면을 이력에 쌓을 것인가. 지도에서 고르는 화면끼리 옮겨 가는 것(지역 → 지역, 지역 → 시·도, 시·도 → 시·도)은 쌓지 않는다.
+   * 시·도 화면은 거기서 고른 그 시·도의 지역으로 갈 때만 쌓는다(뒤로 가면 시·도 화면으로 돌아온다).
+   */
+  function keepsPast(here, next) {
+    if (here.sido) return next.region ? next.region.sido === here.sido : !next.sido;
+    if (here.region) return !next.region && !next.sido;
+    return true;
+  }
+
+  /**
+   * 상세 화면을 연다. 보던 화면을 이력에 쌓되, 지도에서 고르는 화면끼리 옮겨 가는 것은 쌓지 않는다(keepsPast).
    * 이미 거쳐 온 화면이면(여행 → 장소 → 지역 → 같은 여행) 그 자리까지 이력을 되감아, 뒤로 가기가 제자리를 돌지 않게 한다.
    */
   function openScreen(screen, moveMap) {
@@ -1040,7 +1149,11 @@
     const at = state.trail.findIndex((past) => sameScreen(past, screen));
     let next = screen;
     if (at >= 0) next = state.trail.splice(at)[0];
-    else if (!sameScreen(here, screen) && !(here.region && screen.region)) state.trail.push(here);
+    else {
+      // 다른 시·도로 옮기면 거쳐 온 시·도 화면은 이력에서 뺀다(뒤로 가기가 시·도를 차례로 되짚지 않게)
+      if (screen.sido) while (state.trail.length && state.trail[state.trail.length - 1].sido) state.trail.pop();
+      if (!sameScreen(here, screen) && keepsPast(here, screen)) state.trail.push(here);
+    }
     showScreen(next, moveMap);
   }
 
@@ -1053,6 +1166,7 @@
     const name = back.tripId ? tripTitle(state.agg.tripById.get(back.tripId))
       : back.placeId ? state.agg.placeById.get(back.placeId).name
       : back.region ? back.region.name
+      : back.sido ? back.sido
       : { map: '전체 목록', trips: '여행 목록', places: '장소 목록' }[back.tab];
     return '← ' + name;
   }
@@ -1075,16 +1189,138 @@
     openScreen(Object.assign(listScreen('map'), { region: region }), moveMap);
   }
 
+  /** 시·도의 시·군을 고르는 화면을 연다. 지도는 그 시·도로 확대된다. */
+  function openSido(name) { openScreen(Object.assign(listScreen('map'), { sido: name }), true); }
+
   function openTrip(trip) { openScreen(Object.assign(listScreen(state.tab), { tripId: trip.id }), true); }
   function openPlace(place) { openScreen(Object.assign(listScreen(state.tab), { placeId: place.id }), true); }
 
-  /* ---------- hover: 도형 강조 + 글자 이름표 + 한 줄 요약(터치 기기에서는 쓰지 않는다) ---------- */
+  /* ---------- 지도 누르기: 마우스는 바로 고르고, 손가락은 두 번에 나눠 고른다 ---------- */
+
+  // 지도 위에서 마지막으로 본 포인터. type 은 'mouse' | 'touch' | 'pen'(아직 모르면 빈 문자열).
+  // click 에 종류가 실려 오지 않는 브라우저(사파리)에서 그 누름이 손가락인지 알아내고, 손가락이 남기는 hover 를 막는 데 쓴다.
+  const pointer = { type: '', multi: false, moved: false, x: 0, y: 0 };
+  let tapTimer = null;  // 기다리고 있는 손가락 누름
+  let lastTapAt = 0;
+  let seenClick = null; // 도형이 이미 처리한 누름(같은 누름이 지도에도 전달된다)
+
+  function watchPointer() {
+    const box = $('map');
+    box.addEventListener('pointerdown', (event) => {
+      pointer.type = event.pointerType || '';
+      if (event.isPrimary === false) { pointer.multi = true; cancelTap(); return; } // 두 번째 손가락: 확대하는 중이다
+      Object.assign(pointer, { multi: false, moved: false, x: event.clientX, y: event.clientY });
+      if (pointer.type && pointer.type !== 'mouse') dropHover();
+    }, true);
+    const onMove = (event) => {
+      if (event.pointerType === 'mouse') pointer.type = 'mouse';
+      else if (Math.hypot(event.clientX - pointer.x, event.clientY - pointer.y) > TAP_SLOP_PX) pointer.moved = true;
+    };
+    box.addEventListener('pointerover', onMove, true); // mouseover 보다 먼저 온다
+    box.addEventListener('pointermove', onMove, true);
+  }
+
+  /** 그 누름이 손가락(이나 펜)인가. 누름에 종류가 없으면 바로 앞 포인터의 종류로, 그것도 모르면 기기의 주 입력 장치로 정한다. */
+  function byFinger(event) {
+    const type = (event.originalEvent && event.originalEvent.pointerType) || pointer.type;
+    return type ? type !== 'mouse' : COARSE;
+  }
+
+  function onShapeClick(region, event) {
+    seenClick = event.originalEvent || event;
+    if (byFinger(event)) queueTap(region); else selectRegion(region, false);
+  }
+
+  /** 도형이 없는 곳(바다)을 눌렀을 때. 손가락이면 가까운 지역을 찾아 준다 — 괌이나 작은 섬은 정확히 누르기 어렵다. */
+  function onMapClick(event) {
+    if ((event.originalEvent || event) === seenClick || !byFinger(event)) return;
+    queueTap(nearestRegion(event.containerPoint, TAP_NEAR_PX));
+  }
+
+  /**
+   * 손가락 누름은 잠깐 기다렸다가 처리한다. 그 사이 한 번 더 누르면 두 번 톡(지도 확대)이므로 둘 다 버린다.
+   * 두 손가락을 댔거나 누른 채 끌었던 누름도 버린다. region 이 null 이면 가까운 지역이 없는 빈 곳이다.
+   */
+  function queueTap(region) {
+    const again = tapTimer !== null || Date.now() - lastTapAt < TAP_WAIT_MS;
+    cancelTap();
+    lastTapAt = Date.now();
+    if (again || pointer.multi || pointer.moved || !region) return;
+    tapTimer = setTimeout(() => { tapTimer = null; tapRegion(region); }, TAP_WAIT_MS);
+  }
+
+  function cancelTap() {
+    clearTimeout(tapTimer);
+    tapTimer = null;
+  }
+
+  /** 손가락으로 누른 지역을 고른다. 국내의 작은 시·군은 그 시·도부터 연다. */
+  function tapRegion(region) {
+    if (region.scope !== state.mode || isDialogOpen()) return; // 기다리는 사이 화면이 바뀌었다
+    if (needsSido(region)) openSido(region.sido); else selectRegion(region, false);
+  }
+
+  /** 지금 지도가 확대돼 있는 시·도: 시·도 화면이거나, 시·도 화면에서 고른 지역 상세를 보고 있을 때. */
+  function sidoInView() {
+    const back = state.trail[state.trail.length - 1];
+    return state.sido || (state.selected && back && back.sido) || '';
+  }
+
+  /** 시·도를 먼저 열어야 하는가. 지역이 하나뿐인 시·도, 이미 열어 둔 시·도, 화면에서 큼직한 시·군은 바로 고른다. */
+  function needsSido(region) {
+    if (region.scope !== 'kr' || sidos.get(region.sido).length < 2) return false;
+    return region.sido !== sidoInView() && shortSidePx(region) < BIG_ENOUGH_PX;
+  }
+
+  /** 지역이 지금 화면에서 차지하는 상자의 짧은 변(픽셀) */
+  function shortSidePx(region) {
+    const a = map.latLngToContainerPoint(region.bounds[0]), b = map.latLngToContainerPoint(region.bounds[1]);
+    return Math.min(Math.abs(a.x - b.x), Math.abs(a.y - b.y));
+  }
+
+  /** 점 p 에서 선분 ab 까지의 거리 */
+  function segmentDistance(p, a, b) {
+    const dx = b.x - a.x, dy = b.y - a.y;
+    const len = dx * dx + dy * dy;
+    const t = len ? Math.max(0, Math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / len)) : 0;
+    return Math.hypot(p.x - a.x - t * dx, p.y - a.y - t * dy);
+  }
+
+  /** 화면의 점 point 에서 limit 픽셀 안에 있는 가장 가까운 지역. 없으면 null. */
+  function nearestRegion(point, limit) {
+    const here = map.containerPointToLatLng(point);
+    const far = map.containerPointToLatLng([point.x + limit, point.y + limit]);
+    const dLat = Math.abs(here.lat - far.lat), dLng = Math.abs(here.lng - far.lng);
+    let best = null, bestDist = Infinity;
+    regions[state.mode].forEach((region) => region.parts.forEach((part) => {
+      // 범위가 멀리 벗어난 조각은 윤곽을 따져 보지 않는다
+      if (here.lng < part.w - dLng || here.lng > part.e + dLng || here.lat < part.s - dLat || here.lat > part.n + dLat) return;
+      let dist = 0;
+      if (!insideRing([here.lat, here.lng], part.ring)) {
+        const pts = part.ring.map((pt) => map.latLngToContainerPoint([pt[1], pt[0]]));
+        dist = pts.reduce((min, pt, i) => Math.min(min, segmentDistance(point, pts[i ? i - 1 : pts.length - 1], pt)), Infinity);
+      }
+      if (dist < bestDist) { best = region; bestDist = dist; }
+    }));
+    return bestDist <= limit ? best : null;
+  }
+
+  /* ---------- hover: 도형 강조 + 글자 이름표 + 한 줄 요약(마우스로만. 손가락으로 누를 때는 쓰지 않는다) ---------- */
+
+  /** 손가락으로 누르면 브라우저가 마우스 이벤트를 흉내 내어 보낸다. 마지막 포인터가 마우스일 때만 hover 로 친다. */
+  function canHover() { return pointer.type ? pointer.type === 'mouse' : CAN_HOVER; }
+
+  /** 손가락을 대면 남아 있던 hover 강조와 한 줄 요약을 치운다(마우스를 붙여 쓰다가 손가락으로 누를 때). */
+  function dropHover() {
+    if (state.hover) onRegionOut(state.hover);
+    hideHoverPill();
+  }
 
   function onRegionOver(region) {
-    if (!CAN_HOVER || state.hover === region) return;
+    if (!canHover() || state.hover === region) return;
     state.hover = region;
     paintRegion(region);
-    raiseSelected();
+    raiseMarks();
     showHoverLabel(region);
     showHoverPill(region);
   }
@@ -1093,7 +1329,7 @@
     if (state.hover !== region) return;
     state.hover = null;
     paintRegion(region);
-    raiseSelected();
+    raiseMarks();
     clearHoverLabel();
     hideHoverPill();
   }
@@ -1147,11 +1383,15 @@
 
   /** 지금 줌·모드에서 보여 줄 이름표 후보. 앞에 있을수록 먼저 자리를 잡는다. */
   function labelCandidates() {
-    if (state.mode === 'kr' && map.getZoom() < MAP_RULES.kr.sggLabelZoom) return sidoLabels;
+    const low = state.mode === 'kr' && map.getZoom() < MAP_RULES.kr.sggLabelZoom; // 시·군 이름을 다 띄우기에는 작은 줌
+    const picking = (r) => !!state.sido && r.sido === state.sido;                  // 고르고 있는 시·도의 시·군
+    if (low && !state.sido) return sidoLabels;
     const list = Array.from(regions[state.mode].values());
-    const shown = state.mode === 'kr' ? list : list.filter(summaryOf); // 세계는 다녀온 나라만
-    const rank = (r) => (summaryOf(r) ? 1e9 : 0) + r.area;             // 다녀온 곳 먼저, 그다음 넓은 곳
+    // 세계는 다녀온 나라만. 작은 줌의 시·도 화면은 그 시·도의 시·군 이름을 놓고, 남는 자리에 다른 시·도 이름을 놓는다.
+    const shown = low ? list.filter(picking) : state.mode === 'kr' ? list : list.filter(summaryOf);
+    const rank = (r) => (picking(r) ? 2e9 : 0) + (summaryOf(r) ? 1e9 : 0) + r.area; // 고르는 시·도 먼저, 다녀온 곳, 넓은 곳
     return shown.sort((a, b) => rank(b) - rank(a)).map((r) => ({ key: r.key, text: r.label, spots: regionLabelSpots(r) }))
+      .concat(low ? sidoLabels.filter((cand) => cand.text !== state.sido) : [])
       .concat(cityLabelCandidates());
   }
 
@@ -1195,6 +1435,7 @@
     labelLayer.clearLayers();
     hoverMarker = null;
     shownLabels = new Map();
+    labelSido = state.sido;
     const taken = [];
     const dots = dottedCities().map((city) => {
       const p = map.project(city.listed.pos, map.getZoom());
@@ -1242,7 +1483,7 @@
   }
 
   const VIEWS = {
-    home: renderHome, region: renderRegion, trips: renderTrips, trip: renderTripDetail, places: renderPlaces, place: renderPlaceDetail,
+    home: renderHome, sido: renderSido, region: renderRegion, trips: renderTrips, trip: renderTripDetail, places: renderPlaces, place: renderPlaceDetail,
   };
 
   function renderPanel() {
@@ -1410,6 +1651,37 @@
     if (!state.loaded) empty.textContent = '기록을 불러오는 중…';
     else if (!state.records.length) empty.textContent = '위의 + 여행 기록을 누르거나 지도에서 다녀온 지역을 눌러 첫 여행을 남겨 보세요.';
     else empty.textContent = state.mode === 'kr' ? '아직 국내 기록이 없습니다. 지도에서 시·군을 눌러 보세요.' : '아직 해외 기록이 없습니다. 지도에서 나라를 눌러 보세요.';
+  }
+
+  /* ---------- 시·도 화면: 손가락으로 시·도를 먼저 누른 뒤 시·군을 고르는 곳 ---------- */
+
+  /** 시·군 하나를 고르는 버튼. 다녀온 곳은 색과 함께 ✓ 로도 표시한다. */
+  function sidoButton(region) {
+    const li = h('li');
+    const btn = h('button', 'sido-btn');
+    const visited = !!summaryOf(region);
+    btn.type = 'button';
+    btn.append(h('span', 'sido-btn__name', region.label));
+    if (visited) {
+      const mark = h('span', 'sido-btn__mark', '✓');
+      mark.setAttribute('aria-hidden', 'true');
+      btn.append(mark);
+      btn.classList.add('is-visited');
+      btn.setAttribute('aria-label', region.label + ', 다녀온 곳');
+    }
+    btn.addEventListener('click', () => selectRegion(region, true));
+    li.append(btn);
+    return li;
+  }
+
+  /** 지도에서 작은 시·군은 확대해도 누르기 어려우므로, 그 시·도의 시·군을 모두 버튼으로 내놓는다(가나다순). */
+  function renderSido() {
+    const list = sidos.get(state.sido).slice().sort((a, b) => a.label.localeCompare(b.label, 'ko'));
+    const visited = list.filter(summaryOf).length;
+    $('sido-back').textContent = backLabel();
+    $('sido-title').textContent = state.sido + ' 시·군 ' + list.length + '곳';
+    $('sido-summary').textContent = '지도에서 누르거나 아래에서 골라 주세요.' + (visited ? ' ✓ 표시는 다녀온 곳입니다(' + visited + '곳).' : '');
+    $('sido-list').replaceChildren(...list.map(sidoButton));
   }
 
   /* ---------- 여행 한 줄 (여행 탭과 지역 상세가 같이 쓴다) ---------- */
@@ -2326,7 +2598,7 @@
     $('search-input').addEventListener('keydown', (event) => onSearchEnter(event, $('search-input'), pickSearchResult));
     $('sort-select').addEventListener('change', () => { state.sort = $('sort-select').value; renderRegionList(); });
 
-    ['region-back', 'trip-back', 'place-back'].forEach((id) => onClick(id, goBack));
+    ['sido-back', 'region-back', 'trip-back', 'place-back'].forEach((id) => onClick(id, goBack));
     onClick('btn-add-region-trip', () => openTripForm(null, state.selected));
     onClick('btn-add-place', () => openPlaceForm(null, { region: state.selected }));
 
@@ -2381,10 +2653,10 @@
     onClick('st-export', exportJson);
     onClick('st-close', () => $('dlg-settings').close());
 
-    // 기기를 돌리면(세로↔가로) 지도가 다시 화면에 들어오게 맞춘다.
+    // 기기를 돌리면(세로↔가로) 배치가 자리 잡은 뒤 지도 크기를 다시 잰다. 다시 맞추는 일은 지도의 resize 가 한다.
     window.matchMedia('(orientation: portrait)').addEventListener('change', () => {
       if (!map) return;
-      setTimeout(() => { map.invalidateSize(); focusMap(); renderLabels(); }, 200);
+      setTimeout(() => { map.invalidateSize(); renderLabels(); }, 200);
     });
 
     // 다른 기기에서 바뀐 내용 받아오기: 탭이 다시 보일 때, 폼이 열려 있지 않으면 조용히 다시 받는다.
@@ -2444,6 +2716,7 @@
     }
     buildRegions('kr', geo.kr);
     buildRegions('world', geo.world);
+    buildSidos();
     sidoLabels = buildSidoLabels(geo.kr);
     initMap(geo);
     setMode('kr');
