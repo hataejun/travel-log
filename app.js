@@ -1,6 +1,6 @@
 /* ==========================================================================
    도윤이 가족 여행 기록 — app.js
-   지도에서 다녀온 지역(국내 시·군 / 해외 국가)을 눌러 방문 기록과 장소를 남긴다.
+   여행 한 건(기간 + 다녀온 지역 여러 곳)을 기록 하나로 남기고, 다녀온 지역을 지도에 칠한다.
    빌드 도구 없음. Leaflet 1.9.4 를 타일 없이 경계 도형을 그리는 데만 쓴다.
    기록은 저장 서버(worker/)에 레코드 단위로 POST / DELETE 한다.
    ========================================================================== */
@@ -20,8 +20,17 @@
   const HOME_COUNTRY = 'KR'; // 세계 지도에서 누르면 국내 지도로 넘어가는 나라
   const NO_ISO = '-99';      // 경계 데이터에서 국가 코드가 없는 영토(기록 불가)
   const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+  const MAX_TRIP_REGIONS = 30;
+  const CONFLICT_RETRIES = 3; // 다른 기록만 바뀐 충돌을 묻지 않고 다시 보내는 횟수
 
-  const LEVEL_COLORS = ['#c9e4d0', '#98d0b1', '#62b591', '#2f9277', '#0f6b5c']; // 평균 별점 5단계
+  // 다녀온 지역의 채움색. 평균 별점 3단계 + 별점 없음(초록 계열과 다른 색조).
+  // dark 인 색 위의 이름표는 흰 글자로 쓴다.
+  const FILL = {
+    none: { color: '#b9afd8' },
+    low: { color: '#b7dcc1' },
+    mid: { color: '#63b08b' },
+    high: { color: '#1b6453', dark: true },
+  };
   const COLOR = { land: '#f8f6f1', landHover: '#ebe6d9', line: '#b9b4a8', hoverLine: '#2b3238', selectedLine: '#0f3447' };
   const MAP_RULES = {
     kr: { maxZoom: 12, focusZoom: 10, sggLabelZoom: 9 },
@@ -29,6 +38,7 @@
   };
   const MAIN_PIECE_RATIO = 0.2;  // 가장 큰 조각 대비 이 비율 이상인 조각만 중심·범위 계산에 쓴다
   const FIT_PAD = { topLeft: [12, 12], bottomRight: [12, 58] }; // 아래쪽은 범례·출처 줄 자리
+  const FOCUS_PAD = [48, 48];
   const SEAM_PX = 2.5;           // 강조된 지역의 채움 테두리 굵기(채움 가장자리로 밑선이 비치지 않게)
   const LABEL_PX = 12;
   const HOVER_LABEL_PX = 14;
@@ -36,7 +46,9 @@
   const SYNC_STALE_MS = 30 * 1000;
   const FETCH_TIMEOUT_MS = 12 * 1000;
   const TOAST_MS = 2600;
+  const MEMO_PREVIEW = 120;      // 충돌 창에 보여 줄 메모 길이
   const CAN_HOVER = window.matchMedia('(hover: hover)').matches;
+  const KEPT_TEXT = '다른 기기의 내용을 그대로 두었습니다.';
 
   /* ========== 유틸 ========== */
 
@@ -51,6 +63,8 @@
   }
 
   function sum(list, pick) { return list.reduce((acc, item) => acc + pick(item), 0); }
+  /** 평균. 값이 없으면 null(= 별점 없음) */
+  function mean(list) { return list.length ? sum(list, (x) => x) / list.length : null; }
   function nowISO() { return new Date().toISOString(); }
 
   function todayISO() {
@@ -59,16 +73,40 @@
     return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate());
   }
 
-  function newId(type) {
-    return (type === 'visit' ? 'v_' : 'p_') + Date.now() + '_' + Math.random().toString(36).slice(2, 6).padEnd(4, '0');
+  /** 새 기록의 id. 여행은 t_, 장소는 p_ 로 시작한다. */
+  function newId(prefix) {
+    return prefix + '_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6).padEnd(4, '0');
   }
 
   function fmtRating(value) { return Number(value).toFixed(1); }
 
-  function fmtDate(iso) {
-    if (!DATE_RE.test(iso)) return '날짜 없음';
+  function dateParts(iso) {
     const [y, m, d] = iso.split('-').map(Number);
-    return y + '년 ' + m + '월 ' + d + '일';
+    return { y: y, m: m, d: d, utc: Date.UTC(y, m - 1, d) };
+  }
+
+  /** 달력에 있는 날짜인가(2026-02-30 같은 값은 거른다) */
+  function isDate(iso) {
+    if (typeof iso !== 'string' || !DATE_RE.test(iso)) return false;
+    const p = dateParts(iso);
+    const back = new Date(p.utc);
+    return back.getUTCFullYear() === p.y && back.getUTCMonth() === p.m - 1 && back.getUTCDate() === p.d;
+  }
+
+  function fmtDate(iso) {
+    const p = dateParts(iso);
+    return p.y + '년 ' + p.m + '월 ' + p.d + '일';
+  }
+
+  /** 여행 기간. 예: 2026년 8월 14일 ~ 16일 · 2박 3일 / 2026년 8월 14일 · 당일. skipYear 면 앞의 연도를 뺀다. */
+  function fmtPeriod(start, end, skipYear) {
+    const s = dateParts(start), e = dateParts(end);
+    const monthDay = (p) => p.m + '월 ' + p.d + '일';
+    const head = (skipYear ? '' : s.y + '년 ') + monthDay(s);
+    const nights = Math.round((e.utc - s.utc) / 86400000);
+    if (nights < 1) return head + ' · 당일';
+    const tail = e.y !== s.y ? e.y + '년 ' + monthDay(e) : e.m !== s.m ? monthDay(e) : e.d + '일';
+    return head + ' ~ ' + tail + ' · ' + nights + '박 ' + (nights + 1) + '일';
   }
 
   /** 검색 비교용: 공백 제거 + 소문자 */
@@ -91,18 +129,42 @@
     return wrap;
   }
 
+  /** 별점이 있으면 별, 없으면 '별점 없음' 꼬리표 */
+  function ratingNode(rating) { return rating === null ? h('span', 'tag', '별점 없음') : starsNode(rating); }
+
+  function heartNode() {
+    const node = h('span', 'heart', '♥');
+    node.setAttribute('role', 'img');
+    node.setAttribute('aria-label', '좋았던 여행');
+    return node;
+  }
+
   function isDialogOpen() { return !!document.querySelector('dialog[open]'); }
+
+  /** 누름 단추 묶음(탭, 지도 종류, 거르기)에서 지금 값을 표시한다. */
+  function markPressed(attr, value) {
+    document.querySelectorAll('[data-' + attr + ']').forEach((btn) => {
+      const on = btn.dataset[attr] === value;
+      btn.classList.toggle('is-active', on);
+      btn.setAttribute('aria-pressed', String(on));
+    });
+  }
 
   /* ========== 상태 ========== */
 
   const state = {
+    tab: 'map',          // 'map' | 'trips'
     mode: 'kr',          // 'kr' | 'world'
     selected: null,      // 선택된 지역(region 객체)
+    tripId: '',          // 상세를 보고 있는 여행
+    tripBack: null,      // 여행 상세에서 뒤로 갈 지역(없으면 여행 목록)
+    highlight: new Set(), // 여행 상세가 열려 있을 때 윤곽을 강조할 지역들
+    tripFilter: 'all',   // 'all' | 'liked'
     hover: null,         // 마우스가 올라가 있는 지역
-    raw: [],             // 서버가 준 레코드 원본(백업 내보내기용)
+    raw: [],             // 서버가 준 레코드 원본(백업 내보내기, 수정의 기준)
     records: [],         // 정리된 레코드(화면에 쓰는 것)
     agg: null,           // 집계 결과
-    serverVersion: null, // 서버 리비전(쓰기마다 +1). 데이터 스키마 버전이 아니다
+    serverVersion: null, // 서버 문서 번호(쓰기마다 +1). state.raw 가 온전히 반영한 번호만 담는다
     lastSync: 0,
     loaded: false,       // 서버 또는 캐시에서 한 번이라도 불러왔는가
     offline: false,      // 서버에 못 닿아 저장된 사본을 보는 중(읽기 전용)
@@ -120,6 +182,7 @@
   const layers = { kr: null, world: null };
 
   function regionId(scope, key) { return scope + '|' + key; }
+  function isHomeCountry(region) { return region.scope === 'world' && region.key === HOME_COUNTRY; }
 
   /* ========== 레코드 정리 ========== */
 
@@ -130,33 +193,68 @@
     return Number.isFinite(n) && n >= 0.5 && n <= 5 ? n : null;
   }
 
-  /** 서버 레코드 하나를 화면용으로 정리한다. 쓸 수 없는 레코드는 null(화면에서만 제외, 서버에서 지우지 않는다). */
+  /** 기록할 수 있는 지역을 찾는다. 경계 데이터에 없거나 대한민국(국내는 시·군으로만 기록)이면 null. */
+  function findRegion(scope, key) {
+    if ((scope !== 'kr' && scope !== 'world') || typeof key !== 'string') return null;
+    const region = regions[scope].get(key);
+    return region && !isHomeCountry(region) ? region : null;
+  }
+
+  /**
+   * 서버 레코드 하나를 화면용으로 정리한다. 쓸 수 없는 레코드는 null(화면에서만 제외, 서버에서 지우지 않는다).
+   * 정리된 레코드는 원본을 raw 로 들고 다닌다 — 수정·삭제의 기준이 되고, 앱이 모르는 필드를 보존한다.
+   */
   function sanitizeRecord(raw) {
     if (!raw || typeof raw !== 'object' || typeof raw.id !== 'string' || !raw.id) return null;
-    if (raw.type !== 'visit' && raw.type !== 'place') return null;
-    if (raw.scope !== 'kr' && raw.scope !== 'world') return null;
-    if (typeof raw.regionKey !== 'string' || !regions[raw.scope].has(raw.regionKey)) return null;
-    if (raw.scope === 'world' && raw.regionKey === HOME_COUNTRY) return null; // 한국은 시·군 단위로만 기록한다
-    const rating = cleanRating(raw.rating);
-    if (rating === null) return null;
-
-    const record = {
-      id: raw.id, type: raw.type, scope: raw.scope, regionKey: raw.regionKey,
-      city: raw.scope === 'world' ? cleanText(raw.city, 40) : '',
-      rating: rating,
-      memo: cleanText(raw.memo, 1000),
-      createdAt: cleanText(raw.createdAt, 40),
-      updatedAt: cleanText(raw.updatedAt, 40),
-    };
-    if (raw.type === 'visit') {
-      record.visitedAt = DATE_RE.test(raw.visitedAt) ? raw.visitedAt : '';
-    } else {
-      record.name = cleanText(raw.name, 80);
-      record.kind = KIND_LABEL[raw.kind] ? raw.kind : 'etc';
-      if (!record.name) return null;
-    }
-    return record;
+    const record = raw.type === 'trip' ? sanitizeTrip(raw) : raw.type === 'place' ? sanitizePlace(raw) : null;
+    if (!record) return null;
+    return Object.assign(record, {
+      id: raw.id, type: raw.type, memo: cleanText(raw.memo, 1000),
+      createdAt: cleanText(raw.createdAt, 40), updatedAt: cleanText(raw.updatedAt, 40), raw: raw,
+    });
   }
+
+  /** 여행. 경계 데이터에 없는 지역은 화면 계산에서만 빼고 unknownRegions 에 원본 그대로 둔다. */
+  function sanitizeTrip(raw) {
+    if (!isDate(raw.startDate) || !isDate(raw.endDate) || raw.endDate < raw.startDate) return null;
+    if (!Array.isArray(raw.regions)) return null;
+    const known = [], unknown = [];
+    raw.regions.forEach((item) => {
+      const region = item && typeof item === 'object' ? findRegion(item.scope, item.key) : null;
+      if (!region) { unknown.push(item); return; }
+      known.push({
+        region: region, city: region.scope === 'world' ? cleanText(item.city, 40) : '',
+        rating: cleanRating(item.rating), raw: item,
+      });
+    });
+    if (!known.length) return null;
+    return {
+      title: cleanText(raw.title, 60), startDate: raw.startDate, endDate: raw.endDate,
+      liked: raw.liked === true, regions: known, unknownRegions: unknown,
+    };
+  }
+
+  function sanitizePlace(raw) {
+    const region = findRegion(raw.scope, raw.regionKey);
+    const rating = cleanRating(raw.rating);
+    const name = cleanText(raw.name, 80);
+    if (!region || rating === null || !name) return null;
+    return {
+      region: region, city: region.scope === 'world' ? cleanText(raw.city, 40) : '',
+      rating: rating, name: name, kind: KIND_LABEL[raw.kind] ? raw.kind : 'etc',
+    };
+  }
+
+  /** 여행에 담긴 지역 하나의 이름. 해외는 도시가 있으면 "일본 오사카". */
+  function stopName(stop) { return stop.city ? stop.region.name + ' ' + stop.city : stop.region.name; }
+
+  /** 제목을 비워 둔 여행의 제목: "강원 속초시", "강원 속초시 외 2곳" */
+  function autoTitle(stops) {
+    if (!stops.length) return '';
+    return stopName(stops[0]) + (stops.length > 1 ? ' 외 ' + (stops.length - 1) + '곳' : '');
+  }
+
+  function tripTitle(trip) { return trip.title || autoTitle(trip.regions); }
 
   /* ========== API (저장 서버) ========== */
 
@@ -164,23 +262,29 @@
 
   function apiError(message, status) {
     const err = new Error(message);
-    err.status = status || 0; // 0 = 서버에 닿지 못함
+    err.status = status || 0; // 0 = 서버에 닿지 못함(요청이 반영됐는지 알 수 없다)
     return err;
   }
 
   function describeHttpError(status, payload) {
     if (status === 401) return '토큰이 올바르지 않습니다. 설정에서 쓰기 토큰을 다시 입력해 주세요.';
     if (status === 403) return '이 주소에서는 저장 서버를 쓸 수 없습니다(허용되지 않은 주소).';
+    if (status === 409) return '다른 기기에서 먼저 저장했습니다. 설정에서 새로고침한 뒤 다시 시도해 주세요.';
     if (status === 413) return '내용이 너무 깁니다. 메모를 줄여 주세요.';
     if (status >= 500) return '저장 서버에 문제가 생겼습니다. 잠시 뒤 다시 시도해 주세요.';
     return (payload && payload.error) || '요청을 처리하지 못했습니다(오류 ' + status + ').';
   }
 
-  /** 읽기(GET)는 인증 없이, 쓰기(POST·DELETE)는 Bearer 토큰으로 보낸다. 실패는 한국어 메시지를 담아 던진다. */
-  async function apiRequest(method, path, body) {
+  /**
+   * 읽기(GET)는 인증 없이, 쓰기(POST·DELETE)는 Bearer 토큰으로 보낸다.
+   * ifMatch 가 숫자면 서버 문서가 그 번호일 때만 쓰게 한다(아니면 서버가 409 로 거절).
+   * 실패는 한국어 메시지를 담아 던지고, 서버가 준 본문은 err.payload 에 붙인다.
+   */
+  async function apiRequest(method, path, body, ifMatch) {
     const headers = {};
     if (method !== 'GET') headers.Authorization = 'Bearer ' + state.token;
     if (body !== undefined) headers['Content-Type'] = 'application/json';
+    if (typeof ifMatch === 'number') headers['If-Match'] = '"' + ifMatch + '"';
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), FETCH_TIMEOUT_MS);
     let res;
@@ -196,7 +300,11 @@
     }
     let payload = null;
     try { payload = await res.json(); } catch (err) { /* 본문이 없거나 JSON 이 아님 */ }
-    if (!res.ok) throw apiError(describeHttpError(res.status, payload), res.status);
+    if (!res.ok) {
+      const failure = apiError(describeHttpError(res.status, payload), res.status);
+      failure.payload = payload;
+      throw failure;
+    }
     if (!payload || typeof payload !== 'object') throw apiError('서버 응답을 이해하지 못했습니다.', res.status);
     return payload;
   }
@@ -212,6 +320,14 @@
     lsSet(LS.cache, JSON.stringify({ savedAt: nowISO(), version: state.serverVersion, places: state.raw }));
   }
 
+  /** 서버가 준 전체 문서로 앱 상태(레코드, 문서 번호, 사본)를 맞춘다. 열려 있는 폼의 입력은 건드리지 않는다. */
+  function adoptDocument(doc) {
+    state.serverVersion = doc.version;
+    state.lastSync = Date.now();
+    applyRaw(doc.places);
+    writeCache();
+  }
+
   /** 서버에서 전체를 다시 받는다. silent 면 실패해도 화면을 건드리지 않는다. */
   async function sync(opts) {
     if (state.syncing) return;
@@ -220,12 +336,9 @@
     try {
       const doc = await apiRequest('GET', '/api/places');
       if (!Array.isArray(doc.places)) throw apiError('서버 응답을 이해하지 못했습니다.', 200);
-      state.serverVersion = doc.version;
-      state.lastSync = Date.now();
       state.offline = false;
       hideBanner();
-      applyRaw(doc.places);
-      writeCache();
+      adoptDocument(doc);
       if (opts.announce) toast('최신 기록을 불러왔습니다.');
     } catch (err) {
       if (!opts.silent) enterOffline();
@@ -247,88 +360,157 @@
     '다시 시도', () => sync({ announce: true }));
   }
 
-  /** 쓰기가 성공한 뒤에만 화면 데이터를 바꾼다. 그 사이 다른 기기가 썼으면 조용히 전체를 다시 받는다. */
+  /**
+   * 쓰기가 성공한 뒤에만 화면 데이터를 바꾼다.
+   * 서버 번호가 내가 아는 번호 바로 다음이 아니면 그 사이 다른 기기가 쓴 것이다. 이때는 문서 번호를 올리지 않고
+   * (올리면 못 받은 변경을 본 것으로 쳐서 다음 수정이 남의 변경을 말없이 덮는다) 조용히 전체를 다시 받는다.
+   */
   function commitWrite(version, mutate) {
     const inOrder = typeof version === 'number' && version === state.serverVersion + 1;
-    if (typeof version === 'number') state.serverVersion = version;
+    if (inOrder) state.serverVersion = version;
     state.lastSync = Date.now();
     applyRaw(mutate(state.raw));
     writeCache();
     if (!inOrder) sync({ silent: true });
   }
 
-  async function saveRecord(record) {
-    const res = await apiRequest('POST', '/api/places', record);
-    const saved = res.place && res.place.id === record.id ? res.place : record;
-    commitWrite(res.version, (raw) => (raw.some((r) => r.id === saved.id)
-      ? raw.map((r) => (r.id === saved.id ? saved : r))
-      : raw.concat([saved])));
+  /* ---------- 쓰기와 충돌 ---------- */
+
+  // 보냈지만 응답을 못 받은 레코드(id → 보낸 것들). 서버에 반영됐을 수 있으므로,
+  // 다시 저장할 때 서버에 있는 것이 이것과 같으면 다른 기기가 아니라 내가 쓴 것으로 본다.
+  const unconfirmed = new Map();
+
+  /** 키 순서와 상관없이 내용이 같은지 비교하기 위한 문자열 */
+  function canon(value) {
+    if (Array.isArray(value)) return '[' + value.map(canon).join(',') + ']';
+    if (value && typeof value === 'object') {
+      return '{' + Object.keys(value).sort().map((k) => JSON.stringify(k) + ':' + canon(value[k])).join(',') + '}';
+    }
+    return JSON.stringify(value === undefined ? null : value);
   }
 
-  async function deleteRecord(id) {
-    const drop = (raw) => raw.filter((r) => r.id !== id);
-    try {
-      const res = await apiRequest('DELETE', '/api/places/' + encodeURIComponent(id));
-      commitWrite(res.version, drop);
-    } catch (err) {
-      if (err.status !== 404) throw err;
-      commitWrite(null, drop); // 다른 기기에서 이미 지운 기록
+  /** 두 레코드의 내용이 같은가. 둘 다 없으면(null) 같은 것으로 본다. */
+  function sameRecord(a, b) { return a && b ? canon(a) === canon(b) : !a && !b; }
+
+  /**
+   * 레코드 한 건을 쓰거나 지운다.
+   *   op = { id, record(저장할 내용) | remove: true, base(폼을 열 때의 원본, 없던 기록이면 null), version(그때의 문서 번호) }
+   * 새 기록은 version 을 null 로 주어 조건 없이 보낸다. 그 밖에는 If-Match 로 보낸다.
+   * 문서 번호는 문서 전체의 것이라 다른 기록이 바뀌어도 409 가 난다. 409 가 오면 서버가 준 최신 문서로 화면을 맞추고,
+   * 같은 id 의 기록이 base 와 같으면(다른 기록만 바뀜) 새 번호로 다시 보낸다.
+   * 그 기록이 바뀌었거나 지워졌으면 덮지 않고 { conflict: { theirs, version } } 을 돌려준다(theirs 가 null 이면 지워진 것).
+   * 끝났으면 { conflict: null }. 그 밖의 실패는 던진다.
+   */
+  async function runWrite(op) {
+    const path = '/api/places' + (op.remove ? '/' + encodeURIComponent(op.id) : '');
+    const drop = (raw) => raw.filter((r) => r.id !== op.id);
+    let version = op.version;
+    for (let attempt = 0; attempt <= CONFLICT_RETRIES; attempt++) {
+      try {
+        const res = await apiRequest(op.remove ? 'DELETE' : 'POST', path, op.remove ? undefined : op.record, version);
+        const saved = res.place && res.place.id === op.id ? res.place : op.record;
+        commitWrite(res.version, op.remove ? drop : (raw) => (raw.some((r) => r.id === op.id)
+          ? raw.map((r) => (r.id === op.id ? saved : r))
+          : raw.concat([saved])));
+        unconfirmed.delete(op.id);
+        return { conflict: null };
+      } catch (err) {
+        if (!err.status && !op.remove) unconfirmed.set(op.id, (unconfirmed.get(op.id) || []).concat([op.record]));
+        if (op.remove && err.status === 404) { commitWrite(null, drop); return { conflict: null }; } // 이미 지워진 기록
+        if (err.status !== 409) throw err;
+        const current = err.payload && err.payload.current;
+        if (!current || !Array.isArray(current.places) || typeof current.version !== 'number') throw err;
+        adoptDocument(current);
+        const theirs = current.places.find((r) => r && r.id === op.id) || null;
+        if (op.remove && !theirs) return { conflict: null }; // 다른 기기가 먼저 지웠다
+        const mine = unconfirmed.get(op.id) || [];
+        if (!sameRecord(theirs, op.base) && !mine.some((sent) => sameRecord(sent, theirs))) {
+          return { conflict: { theirs: theirs, version: current.version } };
+        }
+        version = current.version;
+      }
     }
+    throw apiError('다른 기기에서 계속 저장하고 있어 끝내지 못했습니다. 잠시 뒤 다시 시도해 주세요.', 409);
   }
 
   /* ========== 집계 (레코드가 바뀔 때 한 번 계산해 지도와 패널이 같이 쓴다) ========== */
 
-  /** 평균은 방문 기록 기준, 방문 기록이 없으면 장소 기준 */
-  function summarize(visits, places) {
-    const rated = visits.length ? visits : places;
+  /**
+   * 지역(또는 도시) 하나의 요약.
+   * 점수는 여행에서 매긴 별점의 평균 → 없으면 장소 별점의 평균 → 둘 다 없으면 null(별점 없음).
+   */
+  function summarize(visits, tripRatings, places) {
+    const avg = mean(tripRatings);
     return {
-      visitCount: visits.length,
+      tripCount: visits.length,
       placeCount: places.length,
-      avg: rated.length ? sum(rated, (r) => r.rating) / rated.length : 0,
-      lastVisit: visits.reduce((latest, v) => (v.visitedAt > latest ? v.visitedAt : latest), ''),
+      avg: avg !== null ? avg : mean(places.map((p) => p.rating)),
+      lastVisit: visits.reduce((latest, v) => (v.trip.endDate > latest ? v.trip.endDate : latest), ''),
     };
   }
 
-  /** 한 나라 안의 도시별 묶음(도시를 적은 기록만). 많이 쓴 도시가 앞에 온다. */
-  function groupCities(entry) {
-    const byCity = new Map();
-    const bucket = (city) => byCity.get(city) || byCity.set(city, { visits: [], places: [] }).get(city);
-    entry.visits.forEach((r) => { if (r.city) bucket(r.city).visits.push(r); });
-    entry.places.forEach((r) => { if (r.city) bucket(r.city).places.push(r); });
-    return Array.from(byCity, ([name, b]) => Object.assign({ name: name }, summarize(b.visits, b.places)))
-      .sort((a, b) => (b.visitCount + b.placeCount) - (a.visitCount + a.placeCount) || a.name.localeCompare(b.name, 'ko'));
+  /** 지역(또는 그 안의 도시) 묶음에 여행의 한 지역을 더한다. 같은 여행이 두 번 들어와도 여행은 한 번만 센다. */
+  function addStop(bucket, trip, stop) {
+    let visit = bucket.visits.find((v) => v.trip === trip);
+    if (!visit) { visit = { trip: trip, ratings: [], rating: null }; bucket.visits.push(visit); }
+    if (stop.rating !== null) {
+      visit.ratings.push(stop.rating);
+      visit.rating = mean(visit.ratings); // 이 여행이 이 지역에 준 별점
+      bucket.tripRatings.push(stop.rating);
+    }
   }
 
+  function newBucket() { return { visits: [], tripRatings: [], places: [] }; }
+
   function computeAgg(records) {
+    const trips = records.filter((r) => r.type === 'trip')
+      .sort((a, b) => b.startDate.localeCompare(a.startDate) || b.createdAt.localeCompare(a.createdAt));
+    const places = records.filter((r) => r.type === 'place');
     const byRegion = new Map();
-    records.forEach((r) => {
-      const id = regionId(r.scope, r.regionKey);
-      if (!byRegion.has(id)) byRegion.set(id, { region: regions[r.scope].get(r.regionKey), visits: [], places: [] });
-      byRegion.get(id)[r.type === 'visit' ? 'visits' : 'places'].push(r);
+    const entryOf = (region) => {
+      const id = regionId(region.scope, region.key);
+      if (!byRegion.has(id)) byRegion.set(id, Object.assign(newBucket(), { region: region, cityMap: new Map() }));
+      return byRegion.get(id);
+    };
+    const cityOf = (entry, name) => entry.cityMap.get(name) || entry.cityMap.set(name, newBucket()).get(name);
+    const home = newBucket(); // 세계 지도의 대한민국: 국내 기록 전체
+
+    trips.forEach((trip) => trip.regions.forEach((stop) => {
+      const entry = entryOf(stop.region);
+      addStop(entry, trip, stop);
+      if (stop.city) addStop(cityOf(entry, stop.city), trip, stop);
+      if (stop.region.scope === 'kr') addStop(home, trip, stop);
+    }));
+    places.forEach((place) => {
+      const entry = entryOf(place.region);
+      entry.places.push(place);
+      if (place.city) cityOf(entry, place.city).places.push(place);
+      if (place.region.scope === 'kr') home.places.push(place);
     });
+
     byRegion.forEach((entry) => {
-      entry.visits.sort((a, b) => b.visitedAt.localeCompare(a.visitedAt) || b.createdAt.localeCompare(a.createdAt));
       entry.places.sort((a, b) => a.name.localeCompare(b.name, 'ko'));
-      Object.assign(entry, summarize(entry.visits, entry.places), { cities: groupCities(entry) });
+      // 한 나라 안의 도시별 묶음(도시를 적은 기록만). 많이 쓴 도시가 앞에 온다.
+      entry.cities = Array.from(entry.cityMap, ([name, b]) => Object.assign({ name: name }, summarize(b.visits, b.tripRatings, b.places)))
+        .sort((a, b) => (b.tripCount + b.placeCount) - (a.tripCount + a.placeCount) || a.name.localeCompare(b.name, 'ko'));
+      Object.assign(entry, summarize(entry.visits, entry.tripRatings, entry.places));
     });
     const entries = Array.from(byRegion.values());
     const kr = entries.filter((e) => e.region.scope === 'kr');
-    const visits = records.filter((r) => r.type === 'visit');
-    const krVisits = visits.filter((r) => r.scope === 'kr');
-    const krPlaces = records.filter((r) => r.type === 'place' && r.scope === 'kr');
     return {
       byRegion: byRegion,
       kr: kr,
       world: entries.filter((e) => e.region.scope === 'world'),
-      home: kr.length ? Object.assign({ regionCount: kr.length }, summarize(krVisits, krPlaces)) : null, // 세계 지도의 대한민국
-      visitTotal: visits.length,
-      placeTotal: records.length - visits.length,
+      home: kr.length ? Object.assign({ regionCount: kr.length }, summarize(home.visits, home.tripRatings, home.places)) : null,
+      trips: trips, // 최근 여행부터
+      tripById: new Map(trips.map((t) => [t.id, t])),
+      placeTotal: places.length,
     };
   }
 
   /** 지역의 집계. 기록이 없으면 null. 세계 지도의 대한민국은 국내 기록 전체를 본다. */
   function summaryOf(region) {
-    if (region.scope === 'world' && region.key === HOME_COUNTRY) return state.agg.home;
+    if (isHomeCountry(region)) return state.agg.home;
     return state.agg.byRegion.get(regionId(region.scope, region.key)) || null;
   }
 
@@ -438,11 +620,13 @@
     return [city.center].concat(spots.sort((a, b) => far(a) - far(b)));
   }
 
+
   /**
    * 시도 이름표 후보. 대도시·세종은 그 도시 도형 안에 놓는다(딸린 군이나 섬으로 가지 않게).
    * 도는 소속 시·군 중심 가운데 도 한복판에 가까운 절반에서 고른다
    * (경기처럼 다른 시도를 둘러싼 곳도 제 땅 위에 놓이고, 먼 섬으로 밀려나지 않는다).
    * 자리가 좁은 대도시부터, 그다음 잘게 나뉜 도부터 자리를 잡는다.
+   * 자리마다 그 밑에 깔리는 지역을 함께 둔다(이름표 글자색을 그 지역의 채움색에 맞춘다).
    */
   function buildSidoLabels(geojson) {
     const groups = new Map();
@@ -452,13 +636,13 @@
       // key 를 지역과 같게 두어, 도시에 마우스를 올리면 새 이름표를 겹치지 않고 이 이름표가 굵어진다
       if (city) {
         const feature = geojson.features.find((f) => f.properties.key === name);
-        return { key: city.key, text: name, grain: 0, positions: citySpots(city, feature) };
+        return { key: city.key, text: name, grain: 0, spots: citySpots(city, feature).map((pos) => ({ pos: pos, region: city })) };
       }
       const lat = median(list.map((r) => r.center[0]));
       const lng = median(list.map((r) => r.center[1]));
       const far = (r) => Math.hypot(r.center[0] - lat, r.center[1] - lng);
       const near = list.slice().sort((a, b) => far(a) - far(b)).slice(0, Math.ceil(list.length / 2));
-      return { key: 'sido:' + name, text: name, grain: sum(list, (r) => r.area) / list.length, positions: near.map((r) => r.center) };
+      return { key: 'sido:' + name, text: name, grain: sum(list, (r) => r.area) / list.length, spots: near.map((r) => ({ pos: r.center, region: r })) };
     }).sort((a, b) => a.grain - b.grain);
   }
 
@@ -476,7 +660,10 @@
     layers.kr = buildLayer('kr', geo.kr);
     layers.world = buildLayer('world', geo.world);
     map.on('zoomend', renderLabels);
-    map.on('resize', updateZoomLimits);
+    // 숨겨져 있던 지도(좁은 화면의 여행 탭)가 다시 보이면 크기가 0 에서 바뀐다. 이때는 화면을 새로 맞춘다.
+    map.on('resize', (event) => {
+      if (event.oldSize.x && event.oldSize.y) updateZoomLimits(); else focusMap();
+    });
   }
 
   function buildLayer(scope, geojson) {
@@ -498,10 +685,17 @@
     });
   }
 
-  function levelOf(avg) { return avg < 1.5 ? 0 : avg < 2.5 ? 1 : avg < 3.5 ? 2 : avg < 4.5 ? 3 : 4; }
+  /** 평균 별점의 색 단계. 별점이 없으면(null) none. */
+  function levelOf(avg) { return avg === null ? 'none' : avg < 3.5 ? 'low' : avg < 4.5 ? 'mid' : 'high'; }
+
+  /** 지역의 채움색. 다녀오지 않은 곳은 종이색(마우스를 올리면 조금 진하게). */
+  function fillOf(region, hover) {
+    const summary = summaryOf(region);
+    return summary ? FILL[levelOf(summary.avg)] : { color: hover ? COLOR.landHover : COLOR.land };
+  }
 
   /**
-   * 강조(선택·hover)용 덧그림: 굵은 테두리 선 + 그 위를 덮는 채움. 처음 강조될 때 한 번 만든다.
+   * 강조(선택·hover·여행 상세)용 덧그림: 굵은 테두리 선 + 그 위를 덮는 채움. 처음 강조될 때 한 번 만든다.
    * 선의 안쪽 절반은 채움에 가려 바깥쪽만 보이므로, 도형이 여럿인 지역도 안쪽 경계 없이 한 덩어리로 강조된다.
    * 둘 다 마우스를 받지 않는다 — 마우스 아래의 원래 도형은 순서를 바꾸지 않아야 클릭이 끊기지 않는다.
    */
@@ -515,17 +709,18 @@
 
   /** 지역 하나를 다시 칠한다. 강조된 지역은 덧그림을 맨 위에 올려 이웃 경계선에 가리지 않게 한다. */
   function paintRegion(region) {
-    const summary = summaryOf(region);
-    const selected = state.selected === region;
-    const hover = state.hover === region;
-    const fill = summary ? LEVEL_COLORS[levelOf(summary.avg)] : (hover ? COLOR.landHover : COLOR.land);
-    const base = { fillColor: fill, fillOpacity: summary ? 0.86 : 1, color: COLOR.line, weight: 0.7 };
+    const shown = region.scope === state.mode; // 지금 지도에 없는 쪽의 지역은 강조를 치우기만 한다
+    const selected = shown && state.selected === region;
+    const hover = shown && state.hover === region;
+    const inTrip = shown && state.highlight.has(region);
+    const fill = fillOf(region, hover).color;
+    const base = { fillColor: fill, fillOpacity: 1, color: COLOR.line, weight: 0.7 };
     region.layers.forEach((layer) => layer.setStyle(base));
-    if (!selected && !hover) {
+    if (!selected && !hover && !inTrip) {
       if (region.overlay) region.overlay.lines.concat(region.overlay.caps).forEach((shape) => shape.remove());
       return;
     }
-    const outline = { color: selected ? COLOR.selectedLine : COLOR.hoverLine, weight: (selected ? 6 : 4.5) + SEAM_PX };
+    const outline = { color: hover && !selected ? COLOR.hoverLine : COLOR.selectedLine, weight: (selected ? 6 : 4.5) + SEAM_PX };
     const overlay = overlayOf(region);
     overlay.lines.forEach((line) => line.setStyle(outline).addTo(map).bringToFront());
     overlay.caps.forEach((cap) => cap.setStyle({ fillColor: fill, color: fill }).addTo(map).bringToFront());
@@ -539,26 +734,40 @@
     raiseSelected();
   }
 
+  /** 여행 상세가 열려 있으면 그 여행의 지역들을, 아니면 아무것도 강조하지 않는다. */
+  function syncHighlight() {
+    const trip = currentTrip();
+    const next = new Set(trip ? trip.regions.map((stop) => stop.region) : []);
+    const changed = Array.from(state.highlight).concat(Array.from(next));
+    state.highlight = next;
+    if (!map) return;
+    changed.forEach(paintRegion);
+    raiseSelected();
+  }
+
   function modeBounds() { return layers[state.mode].getBounds(); }
 
+  /** 지도가 화면에 보이는가(좁은 화면의 여행 탭에서는 숨겨져 크기가 0 이다) */
+  function mapVisible() {
+    const size = map.getSize();
+    return size.x > 0 && size.y > 0;
+  }
+
   function updateZoomLimits() {
+    if (!mapVisible()) return;
     map.setMinZoom(0);
     const pad = L.point(FIT_PAD.topLeft).add(FIT_PAD.bottomRight);
     map.setMinZoom(map.getBoundsZoom(modeBounds(), false, pad) - 0.25); // 전체 보기보다 조금만 더 축소 가능
   }
 
   function setMode(mode) {
-    const stale = [state.hover, state.selected].filter(Boolean);
+    const stale = [state.hover, state.selected].filter(Boolean).concat(Array.from(state.highlight));
     if (state.selected && state.selected.scope !== mode) state.selected = null;
     state.mode = mode;
     state.hover = null;
     stale.forEach(paintRegion); // 앞 모드에 남은 강조 테두리를 치운다
     hideHoverPill();
-    document.querySelectorAll('.mode-btn').forEach((btn) => {
-      const on = btn.dataset.mode === mode;
-      btn.classList.toggle('is-active', on);
-      btn.setAttribute('aria-pressed', String(on));
-    });
+    markPressed('mode', mode);
     Object.keys(layers).forEach((scope) => {
       if (scope === mode) layers[scope].addTo(map); else layers[scope].remove();
     });
@@ -566,34 +775,121 @@
     renderAll();
   }
 
-  /** 현재 모드의 전체 지도가 화면에 들어오게 맞춘다(모드 전환, 기기 회전 때). */
+  /** 현재 모드의 전체 지도가 화면에 들어오게 맞춘다(모드 전환, 목록으로 돌아올 때, 기기 회전 때). */
   function fitModeView() {
+    if (!mapVisible()) return;
     // 앞 모드의 제한을 먼저 풀고 → 화면을 맞춘 뒤 → 새 제한을 건다.
     // (제한부터 걸면 Leaflet 이 줌 애니메이션을 시작해, 방금 맞춘 화면을 애니메이션이 끝나며 되돌린다.)
+    // 이동 한계(maxBounds)는 넉넉히 준다. 좁으면 낮은 지도에서 방금 맞춘 화면이 한계 안으로 밀려 제주가 범례에 가린다.
     const bounds = modeBounds();
     map.setMinZoom(0).setMaxZoom(MAP_RULES.kr.maxZoom).setMaxBounds(null);
     map.fitBounds(bounds, { animate: false, paddingTopLeft: FIT_PAD.topLeft, paddingBottomRight: FIT_PAD.bottomRight });
-    map.setMaxBounds(bounds.pad(0.25)).setMaxZoom(MAP_RULES[state.mode].maxZoom);
+    map.setMaxBounds(bounds.pad(0.5)).setMaxZoom(MAP_RULES[state.mode].maxZoom);
     updateZoomLimits();
   }
 
+  /** 지역들이 모두 보이게 지도를 옮긴다. */
+  function fitRegions(list) {
+    const bounds = L.latLngBounds(list[0].bounds);
+    list.slice(1).forEach((region) => bounds.extend(L.latLngBounds(region.bounds)));
+    map.fitBounds(bounds, { maxZoom: MAP_RULES[state.mode].focusZoom, padding: FOCUS_PAD });
+  }
+
+  /** 지금 화면에 맞게 지도를 맞춘다: 여행 상세면 그 여행의 지역들, 지역 상세면 그 지역, 목록이면 전체 보기. */
+  function focusMap() {
+    if (!map || !mapVisible()) return;
+    const trip = currentTrip();
+    const tripRegions = trip ? trip.regions.map((stop) => stop.region).filter((r) => r.scope === state.mode) : [];
+    if (tripRegions.length) fitRegions(tripRegions);
+    else if (state.selected) fitRegions([state.selected]);
+    else fitModeView();
+  }
+
+  /* ========== 화면 이동 (탭 · 지역 상세 · 여행 상세) ========== */
+
+  function currentTrip() { return state.tripId ? state.agg.tripById.get(state.tripId) || null : null; }
+
+  /** 패널에 보여 줄 화면 */
+  function viewName() {
+    if (currentTrip()) return 'trip';
+    if (state.tab === 'trips') return 'trips';
+    return state.selected ? 'region' : 'home';
+  }
+
+  /** 보고 있던 여행이 사라졌으면(다른 기기에서 지움) 들어온 곳으로 돌려보낸다. */
+  function dropMissingTrip() {
+    if (!state.tripId || currentTrip()) return;
+    const back = state.tripBack;
+    state.tripId = '';
+    state.tripBack = null;
+    if (back && back.scope === state.mode) state.selected = back;
+  }
+
+  function deselect() {
+    const previous = state.selected;
+    state.selected = null;
+    if (previous) paintRegion(previous);
+  }
+
+  /** 화면이 바뀐 뒤: 탭 표시, 지도 강조, 지도 크기(탭에 따라 지도가 숨거나 나타난다), 패널을 맞춘다. */
+  function showView() {
+    syncHighlight();
+    $('layout').dataset.screen = state.tab;
+    markPressed('tab', state.tab);
+    if (map) map.invalidateSize();
+    renderPanel();
+    $('panel').scrollTop = 0;
+  }
+
+  /** 탭을 누르면 그 탭의 첫 화면(지도 탭은 전체 목록, 여행 탭은 여행 목록)으로 간다. */
+  function setTab(tab) {
+    state.tab = tab;
+    state.tripId = '';
+    state.tripBack = null;
+    deselect();
+    showView();
+    focusMap();
+  }
+
   function selectRegion(region, moveMap) {
-    if (region.scope === 'world' && region.key === HOME_COUNTRY) { setMode('kr'); return; }
+    state.tab = 'map';
+    state.tripId = '';
+    state.tripBack = null;
+    if (isHomeCountry(region)) { deselect(); setMode('kr'); showView(); return; }
     if (region.scope !== state.mode) setMode(region.scope);
     const previous = state.selected;
     state.selected = region;
     if (previous && previous !== region) paintRegion(previous);
     paintRegion(region);
-    if (moveMap) map.fitBounds(region.bounds, { maxZoom: MAP_RULES[region.scope].focusZoom, padding: [48, 48] });
-    renderPanel();
-    $('panel').scrollTop = 0;
+    showView();
+    if (moveMap && mapVisible()) fitRegions([region]);
   }
 
+  /** 지역 상세에서 목록으로: 지도도 전체 보기로 돌아온다. */
   function clearSelection() {
-    const previous = state.selected;
-    state.selected = null;
-    if (previous) paintRegion(previous);
-    renderPanel();
+    deselect();
+    showView();
+    focusMap();
+  }
+
+  /** 여행 상세를 연다. 지역 상세에서 들어왔으면 뒤로 갈 때 그 지역으로 돌아간다. */
+  function openTrip(trip) {
+    state.tripBack = state.selected;
+    deselect();
+    state.tripId = trip.id;
+    if (!trip.regions.some((stop) => stop.region.scope === state.mode)) setMode(trip.regions[0].region.scope);
+    showView();
+    focusMap();
+  }
+
+  /** 여행 상세에서 뒤로: 들어온 곳(지역 상세 또는 여행 목록)으로 돌아간다. 목록이면 지도는 전체 보기. */
+  function closeTrip() {
+    const back = state.tripBack;
+    state.tripId = '';
+    state.tripBack = null;
+    if (back) { selectRegion(back, true); return; }
+    showView();
+    focusMap();
   }
 
   /* ---------- hover: 도형 강조 + 글자 이름표 + 한 줄 요약(터치 기기에서는 쓰지 않는다) ---------- */
@@ -619,12 +915,12 @@
   function hoverPillText(region) {
     const summary = summaryOf(region);
     const parts = [region.name];
-    if (region.scope === 'world' && region.key === HOME_COUNTRY) {
-      parts.push(summary ? '시·군 ' + summary.regionCount + '곳 방문' : '누르면 국내 지도로');
+    if (isHomeCountry(region)) {
+      parts.push(summary ? '시·군 ' + summary.regionCount + '곳 다녀옴' : '누르면 국내 지도로');
     } else if (summary) {
-      parts.push(summary.visitCount ? '방문 ' + summary.visitCount + '회' : '장소 ' + summary.placeCount + '곳');
+      parts.push(summary.tripCount ? '여행 ' + summary.tripCount + '회' : '장소 ' + summary.placeCount + '곳');
     }
-    if (summary) parts.push('평균 ' + fmtRating(summary.avg));
+    if (summary) parts.push(summary.avg === null ? '별점 없음' : '평균 ' + fmtRating(summary.avg));
     return parts.join(' · ');
   }
 
@@ -646,8 +942,10 @@
 
   function boxesOverlap(a, b) { return a.x1 < b.x2 && b.x1 < a.x2 && a.y1 < b.y2 && b.y1 < a.y2; }
 
-  function addLabel(latlng, text, extraClass) {
-    const icon = L.divIcon({ className: 'map-label' + (extraClass ? ' ' + extraClass : ''), html: h('span', '', text), iconSize: [0, 0] });
+  /** 이름표를 놓는다. 밑에 깔리는 지역의 채움색이 진하면 흰 글자로 쓴다. */
+  function addLabel(latlng, text, under, extraClass) {
+    const tone = fillOf(under, false).dark ? ' map-label--on-dark' : '';
+    const icon = L.divIcon({ className: 'map-label' + tone + (extraClass ? ' ' + extraClass : ''), html: h('span', '', text), iconSize: [0, 0] });
     return L.marker(latlng, { icon: icon, pane: 'labels', interactive: false, keyboard: false }).addTo(labelLayer);
   }
 
@@ -655,9 +953,9 @@
   function labelCandidates() {
     if (state.mode === 'kr' && map.getZoom() < MAP_RULES.kr.sggLabelZoom) return sidoLabels;
     const list = Array.from(regions[state.mode].values());
-    const shown = state.mode === 'kr' ? list : list.filter(summaryOf); // 세계는 방문한 나라만
-    const rank = (r) => (summaryOf(r) ? 1e9 : 0) + r.area;             // 방문한 곳 먼저, 그다음 넓은 곳
-    return shown.sort((a, b) => rank(b) - rank(a)).map((r) => ({ key: r.key, text: r.label, positions: [r.center] }));
+    const shown = state.mode === 'kr' ? list : list.filter(summaryOf); // 세계는 다녀온 나라만
+    const rank = (r) => (summaryOf(r) ? 1e9 : 0) + r.area;             // 다녀온 곳 먼저, 그다음 넓은 곳
+    return shown.sort((a, b) => rank(b) - rank(a)).map((r) => ({ key: r.key, text: r.label, spots: [{ pos: r.center, region: r }] }));
   }
 
   /** 후보를 차례로 놓되, 이미 놓인 이름표와 겹치면 다음 자리를 시도하고 없으면 숨긴다. */
@@ -667,11 +965,11 @@
     shownLabels = new Map();
     const taken = [];
     labelCandidates().forEach((cand) => {
-      for (const pos of cand.positions) {
-        const box = labelBox(pos, cand.text, LABEL_PX);
+      for (const spot of cand.spots) {
+        const box = labelBox(spot.pos, cand.text, LABEL_PX);
         if (taken.some((other) => boxesOverlap(other, box))) continue;
         taken.push(box);
-        shownLabels.set(cand.key, { marker: addLabel(pos, cand.text), box: box });
+        shownLabels.set(cand.key, { marker: addLabel(spot.pos, cand.text, spot.region), box: box });
         break;
       }
     });
@@ -687,7 +985,7 @@
     shownLabels.forEach((other) => {
       if (boxesOverlap(other.box, box)) other.marker.getElement().classList.add('is-dim');
     });
-    hoverMarker = addLabel(region.center, region.label, 'is-hover');
+    hoverMarker = addLabel(region.center, region.label, region, 'is-hover');
   }
 
   function clearHoverLabel() {
@@ -699,16 +997,19 @@
 
   function renderAll() {
     if (!map || !state.agg) return;
+    dropMissingTrip();
+    syncHighlight();
     paintAllRegions();
     renderLabels();
     renderPanel();
   }
 
+  const VIEWS = { home: renderHome, region: renderRegion, trips: renderTrips, trip: renderTripDetail };
+
   function renderPanel() {
-    const detail = !!state.selected;
-    $('view-home').hidden = detail;
-    $('view-detail').hidden = !detail;
-    if (detail) renderDetail(state.selected); else renderHome();
+    const view = viewName();
+    Object.keys(VIEWS).forEach((name) => { $('view-' + name).hidden = name !== view; });
+    VIEWS[view]();
   }
 
   function renderHome() {
@@ -723,42 +1024,55 @@
     $('stat-kr').textContent = agg.kr.length;
     $('stat-kr-total').textContent = total;
     $('stat-kr-bar').style.width = (total ? agg.kr.length / total * 100 : 0) + '%';
-    $('stat-world').textContent = agg.world.length + (agg.home ? 1 : 0); // 국내 기록이 있으면 대한민국도 한 나라
-    $('stat-visits').textContent = agg.visitTotal;
+    $('stat-world').textContent = agg.world.length; // 대한민국은 세지 않는다
+    $('stat-trips').textContent = agg.trips.length;
     $('stat-places').textContent = agg.placeTotal;
   }
 
-  /* ---------- 지역 검색 ---------- */
+  /* ---------- 지역 검색 (지도 탭과 여행 폼이 같이 쓴다) ---------- */
 
+  /** 국내 시·군과 나라를 이름으로 찾는다. 상한을 넘으면 more 로 알린다. */
   function searchRegions(query) {
     const q = norm(query);
-    if (!q) return [];
+    if (!q) return { items: [], more: false };
     const hits = [];
     ['kr', 'world'].forEach((scope) => regions[scope].forEach((region) => {
       if (region.search.includes(q) || region.guTerms.some((term) => term.startsWith(q))) hits.push(region);
     }));
     const rank = (r) => (norm(r.name) === q ? 0 : norm(r.label).startsWith(q) || norm(r.name).startsWith(q) ? 1 : 2);
-    return hits.sort((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name, 'ko')).slice(0, SEARCH_LIMIT);
+    hits.sort((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name, 'ko'));
+    return { items: hits.slice(0, SEARCH_LIMIT), more: hits.length > SEARCH_LIMIT };
   }
 
-  function renderSearchResults() {
-    const box = $('search-results');
-    const query = $('search-input').value.trim();
+  /** 검색 결과 목록을 그린다. 결과를 누르면 onPick(region). */
+  function fillSearchResults(box, query, onPick) {
     box.replaceChildren();
-    box.hidden = !query;
-    if (!query) return;
+    box.hidden = !query.trim();
+    if (box.hidden) return;
     const found = searchRegions(query);
-    if (!found.length) { box.append(h('li', 'search__none', '찾는 지역이 없습니다.')); return; }
-    found.forEach((region) => {
+    if (!found.items.length) { box.append(h('li', 'search__none', '찾는 지역이 없습니다.')); return; }
+    found.items.forEach((region) => {
       const btn = h('button', 'search__item');
       btn.type = 'button';
       btn.append(h('span', 'search__name', region.name), h('span', 'tag', region.scope === 'kr' ? '국내' : '해외'));
-      btn.addEventListener('click', () => pickSearchResult(region));
+      btn.addEventListener('click', () => onPick(region));
       const li = h('li');
       li.append(btn);
       box.append(li);
     });
+    if (found.more) box.append(h('li', 'search__none', '더 있습니다. 이름을 더 적어 주세요.'));
   }
+
+  /** 검색 칸의 Enter: 첫 결과를 고른다. 한글을 조합하는 중의 Enter 는 글자를 확정할 뿐이므로 넘긴다. */
+  function onSearchEnter(event, input, onPick) {
+    if (event.key !== 'Enter') return;
+    event.preventDefault(); // 폼 안에서도 저장으로 이어지지 않게
+    if (event.isComposing || event.keyCode === 229) return;
+    const first = searchRegions(input.value).items[0];
+    if (first) onPick(first);
+  }
+
+  function renderSearchResults() { fillSearchResults($('search-results'), $('search-input').value, pickSearchResult); }
 
   function pickSearchResult(region) {
     $('search-input').value = '';
@@ -770,16 +1084,17 @@
 
   function metaLine(summary) {
     const parts = [];
-    if (summary.visitCount) parts.push('방문 ' + summary.visitCount + '회');
+    if (summary.tripCount) parts.push('여행 ' + summary.tripCount + '회');
     if (summary.lastVisit) parts.push('최근 ' + fmtDate(summary.lastVisit));
     if (summary.placeCount) parts.push('장소 ' + summary.placeCount + '곳');
     return parts.join(' · ');
   }
 
+  const byName = (a, b) => a.region.name.localeCompare(b.region.name, 'ko');
   const SORTERS = {
-    recent: (a, b) => b.lastVisit.localeCompare(a.lastVisit) || a.region.name.localeCompare(b.region.name, 'ko'),
-    rating: (a, b) => b.avg - a.avg || a.region.name.localeCompare(b.region.name, 'ko'),
-    name: (a, b) => a.region.name.localeCompare(b.region.name, 'ko'),
+    recent: (a, b) => b.lastVisit.localeCompare(a.lastVisit) || byName(a, b),
+    rating: (a, b) => (b.avg === null ? -1 : b.avg) - (a.avg === null ? -1 : a.avg) || byName(a, b), // 별점 없는 곳은 뒤로
+    name: byName,
   };
 
   /** 현재 모드의 목록 항목. 세계 모드에는 국내 기록을 한 줄(대한민국)로 넣는다. */
@@ -795,15 +1110,16 @@
     const btn = h('button', 'region__btn');
     btn.type = 'button';
     const head = h('span', 'region__head');
-    head.append(h('span', 'region__name', entry.region.name), starsNode(entry.avg));
-    btn.append(head, h('span', 'region__meta', entry.isHome ? '시·군 ' + entry.regionCount + '곳 방문 · 국내 지도에서 보기' : metaLine(entry)));
+    head.append(h('span', 'region__name', entry.region.name), ratingNode(entry.avg));
+    btn.append(head, h('span', 'region__meta', entry.isHome ? '시·군 ' + entry.regionCount + '곳 다녀옴 · 국내 지도에서 보기' : metaLine(entry)));
     btn.addEventListener('click', () => selectRegion(entry.region, true));
     li.append(btn);
     if (entry.cities.length) {
       const cities = h('ul', 'cities');
       entry.cities.forEach((city) => {
         const row = h('li', 'city');
-        row.append(h('span', 'city__name', city.name), h('span', 'city__meta', [metaLine(city), '평균 ' + fmtRating(city.avg)].filter(Boolean).join(' · ')));
+        const facts = [metaLine(city), city.avg === null ? '' : '평균 ' + fmtRating(city.avg)].filter(Boolean).join(' · ');
+        row.append(h('span', 'city__name', city.name), h('span', 'city__meta', facts));
         cities.append(row);
       });
       li.append(cities);
@@ -815,58 +1131,150 @@
     const entries = listEntries().sort(SORTERS[state.sort]);
     const empty = $('list-empty');
     $('list-title').textContent = state.mode === 'kr' ? '다녀온 시·군' : '다녀온 나라';
-    $('region-list').replaceChildren.apply($('region-list'), entries.map(regionRow));
+    $('region-list').replaceChildren(...entries.map(regionRow));
     empty.hidden = entries.length > 0;
     if (!state.loaded) empty.textContent = '기록을 불러오는 중…';
-    else if (!state.records.length) empty.textContent = '지도에서 다녀온 지역을 눌러 첫 기록을 남겨 보세요.';
+    else if (!state.records.length) empty.textContent = '위의 + 여행 기록을 누르거나 지도에서 다녀온 지역을 눌러 첫 여행을 남겨 보세요.';
     else empty.textContent = state.mode === 'kr' ? '아직 국내 기록이 없습니다. 지도에서 시·군을 눌러 보세요.' : '아직 해외 기록이 없습니다. 지도에서 나라를 눌러 보세요.';
+  }
+
+  /* ---------- 여행 한 줄 (여행 탭과 지역 상세가 같이 쓴다) ---------- */
+
+  /** visit 을 주면(지역 상세) 그 지역에 준 별점을 보여 주고, 없으면(여행 탭) 다녀온 지역들을 보여 준다. */
+  function tripRow(trip, visit) {
+    const li = h('li', 'trip');
+    const btn = h('button', 'trip__btn');
+    btn.type = 'button';
+    const head = h('span', 'trip__head');
+    const name = h('span', 'trip__name');
+    name.append(h('span', 'trip__title', tripTitle(trip)));
+    if (trip.liked) name.append(heartNode());
+    head.append(name);
+    if (visit) head.append(ratingNode(visit.rating));
+    btn.append(head, h('span', 'trip__meta', fmtPeriod(trip.startDate, trip.endDate, !visit)));
+    if (!visit) btn.append(h('span', 'trip__meta', trip.regions.map(stopName).join(' · ')));
+    btn.addEventListener('click', () => openTrip(trip));
+    li.append(btn);
+    return li;
+  }
+
+  /* ---------- 여행 탭 ---------- */
+
+  function renderTrips() {
+    const liked = state.tripFilter === 'liked';
+    const list = liked ? state.agg.trips.filter((trip) => trip.liked) : state.agg.trips;
+    const groups = []; // 연도별 묶음(최근 연도부터)
+    list.forEach((trip) => {
+      const year = dateParts(trip.startDate).y;
+      const last = groups[groups.length - 1];
+      if (last && last.year === year) last.trips.push(trip); else groups.push({ year: year, trips: [trip] });
+    });
+    markPressed('filter', state.tripFilter);
+    $('trips-count').textContent = list.length ? String(list.length) : '';
+    $('trip-groups').replaceChildren(...groups.map((group) => {
+      const section = h('section', 'year');
+      const rows = h('ul', 'trip-list');
+      rows.append(...group.trips.map((trip) => tripRow(trip, null)));
+      section.append(h('h3', 'year__title', group.year + '년'), rows);
+      return section;
+    }));
+    const empty = $('trips-empty');
+    empty.hidden = list.length > 0;
+    if (!state.loaded) empty.textContent = '기록을 불러오는 중…';
+    else if (liked && state.agg.trips.length) empty.textContent = '아직 좋았던 여행으로 표시한 여행이 없습니다. 여행을 열어 하트를 눌러 보세요.';
+    else empty.textContent = '아직 여행 기록이 없습니다. 위의 + 여행 기록을 눌러 첫 여행을 남겨 보세요.';
   }
 
   /* ---------- 지역 상세 ---------- */
 
-  function actionButtons(record) {
-    const box = h('div', 'record__actions');
+  function placeRow(place) {
+    const li = h('li', 'record');
+    const head = h('div', 'record__head');
+    head.append(h('span', 'record__name', place.name), h('span', 'tag', KIND_LABEL[place.kind]), starsNode(place.rating));
+    if (place.city) head.append(h('span', 'record__facts', place.city));
+    const actions = h('div', 'record__actions');
     const edit = h('button', 'btn btn--small', '수정');
     const del = h('button', 'btn btn--small btn--danger', '삭제');
     edit.type = del.type = 'button';
-    edit.addEventListener('click', () => openRecordForm(record.type, record));
-    del.addEventListener('click', () => openDeleteConfirm(record));
-    box.append(edit, del);
-    return box;
-  }
-
-  function recordRow(record) {
-    const li = h('li', 'record');
-    const head = h('div', 'record__head');
-    if (record.type === 'place') head.append(h('span', 'record__name', record.name), h('span', 'tag', KIND_LABEL[record.kind]));
-    head.append(starsNode(record.rating));
-    const facts = [record.type === 'visit' ? fmtDate(record.visitedAt) : '', record.city].filter(Boolean);
-    if (facts.length) head.append(h('span', 'record__facts', facts.join(' · ')));
+    edit.addEventListener('click', () => openPlaceForm(place));
+    del.addEventListener('click', () => openDeleteConfirm(place));
+    actions.append(edit, del);
     li.append(head);
-    if (record.memo) li.append(h('p', 'record__memo', record.memo));
-    li.append(actionButtons(record));
+    if (place.memo) li.append(h('p', 'record__memo', place.memo));
+    li.append(actions);
     return li;
   }
 
-  function fillRecordList(listId, countId, records, emptyText) {
-    $(countId).textContent = records.length ? String(records.length) : '';
-    $(listId).replaceChildren.apply($(listId), records.length ? records.map(recordRow) : [h('li', 'empty', emptyText)]);
+  function fillList(listId, countId, rows, emptyText) {
+    $(countId).textContent = rows.length ? String(rows.length) : '';
+    $(listId).replaceChildren(...(rows.length ? rows : [h('li', 'empty', emptyText)]));
   }
 
-  function renderDetail(region) {
+  function renderRegion() {
+    const region = state.selected;
     const entry = summaryOf(region);
-    const summary = $('detail-summary');
-    $('detail-name').textContent = region.name;
+    const summary = $('region-summary');
+    $('region-name').textContent = region.name;
     summary.replaceChildren();
     if (entry) {
-      const facts = [entry.visitCount ? '방문 ' + entry.visitCount + '회' : '방문 기록 없음'];
-      if (entry.lastVisit) facts.push('최근 방문 ' + fmtDate(entry.lastVisit));
-      summary.append(starsNode(entry.avg), h('span', '', facts.join(' · ')));
+      const facts = [entry.tripCount ? '여행 ' + entry.tripCount + '회' : '여행 기록 없음'];
+      if (entry.lastVisit) facts.push('최근 ' + fmtDate(entry.lastVisit));
+      summary.append(ratingNode(entry.avg), h('span', '', facts.join(' · ')));
     } else {
       summary.textContent = '아직 기록이 없습니다.';
     }
-    fillRecordList('visit-list', 'visit-count', entry ? entry.visits : [], '방문 기록을 남겨 보세요.');
-    fillRecordList('place-list', 'place-count', entry ? entry.places : [], '식당·카페·숙소 같은 장소를 남겨 보세요.');
+    fillList('region-trips', 'region-trip-count', entry ? entry.visits.map((visit) => tripRow(visit.trip, visit)) : [], '이 지역에 다녀온 여행을 남겨 보세요.');
+    fillList('place-list', 'place-count', entry ? entry.places.map(placeRow) : [], '식당·카페·숙소 같은 장소를 남겨 보세요.');
+  }
+
+  /* ---------- 여행 상세 ---------- */
+
+  let likeBusy = false;
+
+  function stopRow(stop) {
+    const li = h('li', 'region');
+    const btn = h('button', 'region__btn');
+    btn.type = 'button';
+    const head = h('span', 'region__head');
+    head.append(h('span', 'region__name', stopName(stop)), ratingNode(stop.rating));
+    btn.append(head);
+    btn.addEventListener('click', () => selectRegion(stop.region, true));
+    li.append(btn);
+    return li;
+  }
+
+  function renderTripDetail() {
+    const trip = currentTrip();
+    const like = $('trip-like');
+    $('trip-back').textContent = state.tripBack ? '← ' + state.tripBack.name : '← 여행 목록';
+    $('trip-title').textContent = tripTitle(trip);
+    $('trip-period').textContent = fmtPeriod(trip.startDate, trip.endDate, false);
+    like.textContent = trip.liked ? '♥ 좋았던 여행' : '♡ 좋았어요';
+    like.classList.toggle('is-on', trip.liked);
+    like.setAttribute('aria-pressed', String(trip.liked));
+    like.disabled = likeBusy;
+    $('trip-region-count').textContent = String(trip.regions.length);
+    $('trip-regions').replaceChildren(...trip.regions.map(stopRow));
+    $('trip-memo-box').hidden = !trip.memo;
+    $('trip-memo').textContent = trip.memo;
+  }
+
+  /** 하트를 켜거나 끈다. 누른 순간의 기록을 기준으로 보내고, 서버가 성공을 돌려준 뒤에만 화면이 바뀐다. */
+  async function toggleLiked() {
+    const trip = currentTrip();
+    if (!trip || likeBusy || !ensureWritable()) return;
+    likeBusy = true;
+    $('trip-like').disabled = true;
+    const record = Object.assign({}, trip.raw, { liked: !trip.liked, updatedAt: nowISO() });
+    try {
+      await perform({ id: trip.id, record: record, base: trip.raw, version: state.serverVersion },
+        { done: () => {}, kept: () => toast(KEPT_TEXT) });
+    } catch (err) {
+      if (err.status === 401) openSettings(err.message); else toast(err.message);
+    } finally {
+      likeBusy = false;
+      renderPanel();
+    }
   }
 
   /* ---------- 배너 · 토스트 · 새로고침 버튼 ---------- */
@@ -902,10 +1310,7 @@
     $('btn-refresh').textContent = busy ? '불러오는 중…' : '새로고침';
   }
 
-  /* ========== 폼 (방문 기록 · 장소 · 삭제 확인) ========== */
-
-  const form = { type: 'visit', record: null, region: null, rating: 0, busy: false };
-  const confirmState = { record: null, busy: false };
+  /* ========== 폼 공통 ========== */
 
   /** 쓰기 전에 확인: 읽기 전용이면 알리고, 토큰이 없으면 토큰 입력으로 안내한다. */
   function ensureWritable() {
@@ -914,127 +1319,376 @@
     return true;
   }
 
-  /** ★ 다섯 개. 터치 대상이 44px 이 되도록 별 하나가 버튼 하나이고, 같은 별을 다시 누르면 반 개로 바뀐다. */
-  function buildStarInput() {
-    for (let n = 1; n <= 5; n++) {
+  /**
+   * 별점 입력. 터치 대상이 44px 이 되도록 별 하나가 버튼 하나이고, 같은 별을 다시 누르면 반 개로 바뀐다.
+   * clearable 이면 별점을 지우는 버튼이 붙는다(여행의 지역 별점은 선택이다).
+   */
+  function starInput(label, emptyText, clearable) {
+    let value = 0;
+    const row = h('div', 'star-row');
+    const box = h('div', 'star-input');
+    const text = h('span', 'star-row__text');
+    const clear = h('button', 'btn btn--quiet btn--small', '지우기');
+    box.setAttribute('role', 'group');
+    box.setAttribute('aria-label', label);
+    text.setAttribute('aria-live', 'polite');
+    clear.type = 'button';
+    clear.setAttribute('aria-label', label + ' 지우기');
+    const buttons = [1, 2, 3, 4, 5].map((n) => {
       const btn = h('button', 'star-btn');
       btn.type = 'button';
-      btn.dataset.star = n;
       btn.setAttribute('aria-label', '별 ' + n + '개');
       const fill = h('span', 'star-btn__fill');
       fill.append(h('span', 'star-btn__glyph', '★'));
       btn.append(h('span', 'star-btn__glyph', '★'), fill);
-      btn.addEventListener('click', () => setFormRating(form.rating === n ? n - 0.5 : n));
-      $('rf-stars').append(btn);
+      btn.addEventListener('click', () => set(value === n ? n - 0.5 : n));
+      return btn;
+    });
+    function set(next) {
+      value = next || 0;
+      buttons.forEach((btn, i) => { btn.dataset.fill = value >= i + 1 ? 'full' : value >= i + 0.5 ? 'half' : 'none'; });
+      text.textContent = value ? fmtRating(value) + '점' : emptyText;
+      clear.hidden = !clearable || !value;
+    }
+    clear.addEventListener('click', () => set(0));
+    box.append(...buttons);
+    row.append(box, text, clear);
+    set(0);
+    return { node: row, set: set, get: () => value || null };
+  }
+
+  /** 폼 안에 실패 이유를 보여 준다. prefix 는 폼의 id 머리글자(tf, pf). */
+  function showFormError(prefix, err) {
+    $(prefix + '-error-text').textContent = err.message;
+    $(prefix + '-error-token').hidden = err.status !== 401;
+    $(prefix + '-error').hidden = false;
+  }
+
+  function setFormBusy(prefix, formState, busy) {
+    formState.busy = busy;
+    $(prefix + '-submit').disabled = $(prefix + '-cancel').disabled = busy;
+    $(prefix + '-submit').textContent = busy ? '저장 중…' : '저장';
+  }
+
+  /* ---------- 다른 기기와 겹쳤을 때 묻기 ---------- */
+
+  const conflict = { op: null, info: null, hooks: null, busy: false };
+
+  /**
+   * 쓰기 한 건을 끝까지 처리한다. 끝나면 hooks.done(), 다른 기기가 같은 기록을 먼저 바꿨으면 어느 쪽을 남길지 묻고
+   * 답에 따라 hooks.done()(내 내용으로 저장됨) 또는 hooks.kept()(다른 기기 내용을 둠)을 부른다. 실패는 던진다.
+   */
+  async function perform(op, hooks) {
+    const out = await runWrite(op);
+    if (out.conflict) openConflict(op, out.conflict, hooks); else hooks.done();
+  }
+
+  /** 다른 기기에 있는 내용을 한 줄로 */
+  function describeRaw(raw) {
+    const record = sanitizeRecord(raw);
+    if (!record) return '';
+    return record.type === 'trip'
+      ? tripTitle(record) + ' · ' + fmtPeriod(record.startDate, record.endDate, false)
+      : record.name + ' · ' + KIND_LABEL[record.kind];
+  }
+
+  /** 기록에서 사람이 고칠 수 있는 항목들: [이름, 보여 줄 값] */
+  function editableFields(raw) {
+    const r = sanitizeRecord(raw);
+    if (!r) return [];
+    const memo = ['메모', r.memo.length > MEMO_PREVIEW ? r.memo.slice(0, MEMO_PREVIEW) + '…' : r.memo || '없음', r.memo];
+    const score = (rating) => (rating === null ? '별점 없음' : fmtRating(rating) + '점');
+    if (r.type === 'place') {
+      return [['이름', r.name], ['종류', KIND_LABEL[r.kind]], ['도시', r.city || '없음'], ['별점', score(r.rating)], memo];
+    }
+    return [
+      ['제목', tripTitle(r)], ['기간', fmtPeriod(r.startDate, r.endDate, false)],
+      ['지역', r.regions.map((stop) => stopName(stop) + ' ' + score(stop.rating)).join(', ')],
+      ['좋았어요', r.liked ? '표시함' : '표시 안 함'], memo,
+    ];
+  }
+
+  /** 다른 기기의 기록이 내 것과 다른 항목만, 다른 기기의 값으로 */
+  function differences(theirs, mine) {
+    const other = editableFields(mine);
+    return editableFields(theirs).filter((field, i) => {
+      const last = field.length - 1; // 줄여 보여 주는 메모는 전체 내용으로 비교한다
+      return !other[i] || field[last] !== other[i][last];
+    }).map((field) => field[0] + ': ' + field[1]);
+  }
+
+  function openConflict(op, info, hooks) {
+    Object.assign(conflict, { op: op, info: info, hooks: hooks });
+    const theirs = info.theirs ? describeRaw(info.theirs) : '';
+    $('cx-text').textContent = op.remove ? '다른 기기에서 이 기록을 먼저 고쳤습니다. 그래도 삭제할까요?'
+      : info.theirs ? '다른 기기에서 이 기록을 먼저 고쳤습니다. 내 내용으로 저장하면 다른 기기에서 고친 내용은 사라집니다.'
+      : '다른 기기에서 이 기록을 지웠습니다. 내 내용으로 저장하면 기록이 다시 생깁니다.';
+    $('cx-theirs').textContent = '다른 기기의 내용: ' + theirs;
+    $('cx-theirs').hidden = !theirs;
+    // 저장이면 내가 보내려는 내용과, 삭제면 내가 보고 있던 내용과 견준다.
+    const diff = theirs ? differences(info.theirs, op.remove ? op.base : op.record) : [];
+    $('cx-diff').replaceChildren(...diff.map((line) => h('li', '', line)));
+    $('cx-diff-box').hidden = !diff.length;
+    $('cx-mine').textContent = op.remove ? '그래도 삭제' : '내 내용으로 저장';
+    $('cx-keep').textContent = info.theirs ? '다른 기기 내용 두기' : '지운 채로 두기';
+    $('cx-error').hidden = true;
+    setConflictBusy(false);
+    if (!$('dlg-conflict').open) $('dlg-conflict').showModal();
+  }
+
+  function setConflictBusy(busy) {
+    conflict.busy = busy;
+    $('cx-mine').disabled = $('cx-keep').disabled = busy;
+  }
+
+  /** "내 내용으로 저장": 방금 받은 서버 내용을 기준으로 다시 보낸다. 그 사이 또 바뀌면 다시 묻는다. */
+  async function resolveMine() {
+    if (conflict.busy) return;
+    const op = Object.assign({}, conflict.op, { base: conflict.info.theirs, version: conflict.info.version });
+    const hooks = conflict.hooks;
+    $('cx-error').hidden = true;
+    setConflictBusy(true);
+    try {
+      const out = await runWrite(op);
+      if (out.conflict) { openConflict(op, out.conflict, hooks); return; }
+      $('dlg-conflict').close();
+      hooks.done();
+    } catch (err) {
+      $('cx-error').textContent = err.message;
+      $('cx-error').hidden = false;
+    } finally {
+      setConflictBusy(false);
     }
   }
 
-  function setFormRating(value) {
-    form.rating = value;
-    $('rf-stars').querySelectorAll('.star-btn').forEach((btn) => {
-      const n = Number(btn.dataset.star);
-      btn.dataset.fill = value >= n ? 'full' : value >= n - 0.5 ? 'half' : 'none';
-    });
-    $('rf-rating-text').textContent = value ? fmtRating(value) + '점' : '별을 눌러 주세요';
+  /** "다른 기기 내용 두기": 화면은 이미 서버 내용으로 맞춰져 있으므로 닫기만 한다. */
+  function resolveKeep() {
+    if (conflict.busy) return;
+    $('dlg-conflict').close();
+    conflict.hooks.kept();
   }
+
+  /* ========== 여행 폼 ========== */
+
+  // base·version 은 폼을 열 때의 원본과 문서 번호다. 폼이 열려 있는 동안 화면 데이터가 새로 받아져도 바뀌지 않는다.
+  const tripForm = { id: '', base: null, version: null, keep: [], rows: [], busy: false };
+
+  /** 새 여행(trip 없음)이나 수정 폼을 연다. preset 을 주면 그 지역이 이미 담겨 있다. */
+  function openTripForm(trip, preset) {
+    if (!ensureWritable()) return;
+    Object.assign(tripForm, {
+      id: trip ? trip.id : newId('t'),       // 새 기록의 id 도 여기서 정한다(다시 저장해도 같은 기록)
+      base: trip ? trip.raw : null,
+      version: trip ? state.serverVersion : null,
+      keep: trip ? trip.unknownRegions : [], // 앱이 모르는 지역은 그대로 다시 저장한다
+      rows: [],
+    });
+    $('tf-heading').textContent = trip ? '여행 수정' : '여행 기록';
+    $('tf-start').value = trip ? trip.startDate : todayISO();
+    $('tf-end').value = trip ? trip.endDate : todayISO();
+    $('tf-end').min = $('tf-start').value;
+    $('tf-title').value = trip ? trip.title : '';
+    $('tf-liked').checked = trip ? trip.liked : false;
+    $('tf-memo').value = trip ? trip.memo : '';
+    $('tf-search').value = '';
+    $('tf-error').hidden = true;
+    $('tf-regions').replaceChildren();
+    showSearchNote('');
+    renderFormSearch();
+    if (trip) trip.regions.forEach((stop) => addTripRow(stop.region, stop));
+    else if (preset) addTripRow(preset, null);
+    renderTripRows();
+    setFormBusy('tf', tripForm, false);
+    $('dlg-trip').showModal();
+  }
+
+  /** 시작일을 종료일보다 뒤로 바꾸면 종료일이 따라간다. */
+  function onStartDateChange() {
+    const start = $('tf-start').value;
+    $('tf-end').min = start;
+    if (start && (!$('tf-end').value || $('tf-end').value < start)) $('tf-end').value = start;
+  }
+
+  function showSearchNote(text) {
+    $('tf-search-note').textContent = text;
+    $('tf-search-note').hidden = !text;
+  }
+
+  function renderFormSearch() { fillSearchResults($('tf-results'), $('tf-search').value, addTripRegion); }
+
+  /** 검색 결과에서 고른 지역을 담는다. 담을 수 없으면 이유를 알려 준다. */
+  function addTripRegion(region) {
+    const again = tripForm.rows.some((row) => row.region === region);
+    if (isHomeCountry(region)) { showSearchNote('대한민국은 해외 지역으로 담을 수 없습니다. 다녀온 시·군 이름으로 찾아 주세요.'); return; }
+    if (again && region.scope === 'kr') { showSearchNote('이미 담은 지역입니다.'); return; }
+    if (tripForm.rows.length + tripForm.keep.length >= MAX_TRIP_REGIONS) { showSearchNote('지역은 ' + MAX_TRIP_REGIONS + '곳까지 담을 수 있습니다.'); return; }
+    addTripRow(region, null);
+    renderTripRows();
+    showSearchNote(again ? '같은 나라를 한 번 더 담았습니다. 도시 이름을 서로 다르게 적어 주세요.' : '');
+    $('tf-search').value = '';
+    renderFormSearch();
+    $('tf-search').focus();
+  }
+
+  /** 담은 지역 한 줄: 이름 · 빼기 · (해외면) 도시 이름 · 별점. stop 은 수정할 때의 원래 값. */
+  function addTripRow(region, stop) {
+    const row = { region: region, raw: stop ? stop.raw : null, city: null, stars: starInput(region.name + ' 별점', '별점 없음', true) };
+    const li = h('li', 'trip-row');
+    const head = h('div', 'trip-row__head');
+    const remove = h('button', 'btn btn--small', '빼기');
+    remove.type = 'button';
+    remove.setAttribute('aria-label', region.name + ' 빼기');
+    remove.addEventListener('click', () => {
+      tripForm.rows = tripForm.rows.filter((other) => other !== row);
+      li.remove();
+      renderTripRows();
+    });
+    head.append(h('span', 'trip-row__name', region.name), remove);
+    li.append(head);
+    if (region.scope === 'world') {
+      row.city = h('input', 'input');
+      row.city.type = 'text';
+      row.city.maxLength = 40;
+      row.city.autocomplete = 'off';
+      row.city.placeholder = '도시 이름 (선택) 예: 오사카';
+      row.city.setAttribute('aria-label', region.name + ' 도시 이름');
+      row.city.value = stop ? stop.city : '';
+      row.city.addEventListener('input', renderTripRows);
+      row.city.addEventListener('keydown', (event) => { if (event.key === 'Enter') event.preventDefault(); }); // 지역을 담는 중에 저장되지 않게
+      li.append(row.city);
+    }
+    row.stars.set(stop ? stop.rating : 0);
+    li.append(row.stars.node);
+    tripForm.rows.push(row);
+    $('tf-regions').append(li);
+  }
+
+  function rowStop(row) { return { region: row.region, city: row.city ? row.city.value.trim() : '', rating: row.stars.get() }; }
+
+  /** 담은 지역이 바뀔 때: 개수와, 제목을 비웠을 때 쓰일 자동 제목(placeholder)을 맞춘다. */
+  function renderTripRows() {
+    $('tf-region-count').textContent = tripForm.rows.length ? String(tripForm.rows.length) : '';
+    $('tf-title').placeholder = autoTitle(tripForm.rows.map(rowStop)) || '비워 두면 지역 이름으로 정해집니다';
+  }
+
+  /** 폼 입력을 레코드로 만든다. 입력이 모자라면 안내 문구를 담아 던진다. */
+  function readTripForm() {
+    const start = $('tf-start').value, end = $('tf-end').value;
+    if (!isDate(start)) throw new Error('시작일을 입력해 주세요.');
+    if (!isDate(end)) throw new Error('종료일을 입력해 주세요.');
+    if (end < start) throw new Error('종료일이 시작일보다 앞섭니다. 날짜를 확인해 주세요.');
+    if (!tripForm.rows.length) throw new Error('다녀온 지역을 한 곳 이상 담아 주세요.');
+    const stops = tripForm.rows.map(rowStop);
+    const seen = new Set();
+    stops.forEach((stop) => {
+      const id = regionId(stop.region.scope, stop.region.key) + '|' + norm(stop.city);
+      if (seen.has(id)) throw new Error(stop.region.name + '을(를) 여러 번 담았습니다. 도시 이름을 서로 다르게 적어 주세요.');
+      seen.add(id);
+    });
+    const old = tripForm.base;
+    const now = nowISO();
+    // 원본 위에 덮어써서, 앱이 모르는 필드(나중에 생길 사진 등)를 그대로 보존한다.
+    return Object.assign({}, old, {
+      id: tripForm.id, type: 'trip',
+      title: $('tf-title').value.trim(), // 비우면 빈 문자열로 두고, 보여 줄 때 자동 제목을 만든다
+      startDate: start, endDate: end,
+      memo: $('tf-memo').value.trim(),
+      liked: $('tf-liked').checked,
+      regions: stops.map((stop, i) => Object.assign({}, tripForm.rows[i].raw, {
+        scope: stop.region.scope, key: stop.region.key, city: stop.city, rating: stop.rating,
+      })).concat(tripForm.keep),
+      createdAt: (old && old.createdAt) || now,
+      updatedAt: now,
+    });
+  }
+
+  /** 서버 저장이 성공한 뒤에만 폼을 닫는다. 실패하면 입력을 그대로 두고 폼 안에 이유를 보여 준다. */
+  async function submitForm(event, prefix, dialogId, formState, read) {
+    event.preventDefault();
+    if (formState.busy) return;
+    $(prefix + '-error').hidden = true;
+    let record;
+    try { record = read(); } catch (err) { showFormError(prefix, err); return; }
+    const closeWith = (text) => () => { $(dialogId).close(); toast(text); };
+    setFormBusy(prefix, formState, true);
+    try {
+      await perform({ id: record.id, record: record, base: formState.base, version: formState.version },
+        { done: closeWith('저장했습니다.'), kept: closeWith(KEPT_TEXT) });
+    } catch (err) {
+      showFormError(prefix, err);
+    } finally {
+      setFormBusy(prefix, formState, false);
+    }
+  }
+
+  /* ========== 장소 폼 ========== */
+
+  const placeForm = { id: '', base: null, version: null, region: null, stars: null, busy: false };
 
   /** 그 나라에서 이미 쓴 도시명을 추천 칩으로 보여 준다. 누르면 입력칸에 채워진다. */
   function renderCityChips(region) {
     const entry = summaryOf(region);
     const names = entry ? entry.cities.map((c) => c.name) : [];
-    $('rf-city-chips').hidden = !names.length;
-    $('rf-city-chips').replaceChildren.apply($('rf-city-chips'), names.map((name) => {
+    $('pf-city-chips').hidden = !names.length;
+    $('pf-city-chips').replaceChildren(...names.map((name) => {
       const chip = h('button', 'chip', name);
       chip.type = 'button';
-      chip.addEventListener('click', () => { $('rf-city').value = name; });
+      chip.addEventListener('click', () => { $('pf-city').value = name; });
       return chip;
     }));
   }
 
-  function showFormError(err) {
-    $('rf-error-text').textContent = err.message;
-    $('rf-error-token').hidden = err.status !== 401;
-    $('rf-error').hidden = false;
-  }
-
-  function setFormBusy(busy) {
-    form.busy = busy;
-    $('rf-submit').disabled = $('rf-cancel').disabled = busy;
-    $('rf-submit').textContent = busy ? '저장 중…' : '저장';
-  }
-
-  function openRecordForm(type, record) {
+  /** 지역 상세에서 그 지역의 장소를 새로 쓰거나(place 없음) 고친다. */
+  function openPlaceForm(place) {
     if (!state.selected || !ensureWritable()) return;
     const region = state.selected;
-    const isVisit = type === 'visit';
-    Object.assign(form, { type: type, record: record || null, region: region });
-    $('rf-title').textContent = (isVisit ? '방문 기록 ' : '장소 ') + (record ? '수정' : '추가');
-    $('rf-region').textContent = region.name;
-    $('rf-name-field').hidden = $('rf-kind-field').hidden = isVisit;
-    $('rf-date-field').hidden = !isVisit;
-    $('rf-city-field').hidden = region.scope !== 'world';
-    $('rf-name').value = record && record.name || '';
-    $('rf-kind').value = record && record.kind || 'restaurant';
-    $('rf-date').value = record && record.visitedAt || todayISO();
-    $('rf-city').value = record && record.city || '';
-    $('rf-memo').value = record && record.memo || '';
-    $('rf-error').hidden = true;
-    setFormRating(record ? record.rating : 0);
-    setFormBusy(false);
+    Object.assign(placeForm, {
+      id: place ? place.id : newId('p'),
+      base: place ? place.raw : null,
+      version: place ? state.serverVersion : null,
+      region: region,
+    });
+    $('pf-heading').textContent = place ? '장소 수정' : '장소 추가';
+    $('pf-region').textContent = region.name;
+    $('pf-city-field').hidden = region.scope !== 'world';
+    $('pf-name').value = place ? place.name : '';
+    $('pf-kind').value = place ? place.kind : 'restaurant';
+    $('pf-city').value = place ? place.city : '';
+    $('pf-memo').value = place ? place.memo : '';
+    $('pf-error').hidden = true;
+    placeForm.stars.set(place ? place.rating : 0);
+    setFormBusy('pf', placeForm, false);
     renderCityChips(region);
-    $('dlg-record').showModal();
+    $('dlg-place').showModal();
   }
 
-  /** 폼 입력을 레코드로 만든다. 입력이 모자라면 안내 문구를 담아 던진다. */
-  function readRecordForm() {
-    const old = form.record;
+  function readPlaceForm() {
+    const old = placeForm.base;
     const now = nowISO();
-    const record = {
-      id: old ? old.id : newId(form.type), type: form.type,
-      scope: form.region.scope, regionKey: form.region.key,
-      city: form.region.scope === 'world' ? $('rf-city').value.trim() : '',
-    };
-    if (form.type === 'place') {
-      record.name = $('rf-name').value.trim();
-      record.kind = $('rf-kind').value;
-      if (!record.name) throw new Error('장소 이름을 입력해 주세요.');
-    }
-    if (!form.rating) throw new Error('별점을 선택해 주세요.');
-    record.rating = form.rating;
-    if (form.type === 'visit') {
-      record.visitedAt = $('rf-date').value;
-      if (!DATE_RE.test(record.visitedAt)) throw new Error('방문일을 입력해 주세요.');
-    }
-    record.memo = $('rf-memo').value.trim();
-    record.createdAt = (old && old.createdAt) || now;
-    record.updatedAt = now;
-    return record;
+    const name = $('pf-name').value.trim();
+    const rating = placeForm.stars.get();
+    if (!name) throw new Error('장소 이름을 입력해 주세요.');
+    if (!rating) throw new Error('별점을 선택해 주세요.');
+    return Object.assign({}, old, {
+      id: placeForm.id, type: 'place',
+      scope: placeForm.region.scope, regionKey: placeForm.region.key,
+      city: placeForm.region.scope === 'world' ? $('pf-city').value.trim() : '',
+      name: name, kind: $('pf-kind').value, rating: rating,
+      memo: $('pf-memo').value.trim(),
+      createdAt: (old && old.createdAt) || now,
+      updatedAt: now,
+    });
   }
 
-  /** 서버 저장이 성공한 뒤에만 폼을 닫는다. 실패하면 입력을 그대로 두고 폼 안에 이유를 보여 준다. */
-  async function submitRecordForm(event) {
-    event.preventDefault();
-    if (form.busy) return;
-    $('rf-error').hidden = true;
-    let record;
-    try { record = readRecordForm(); } catch (err) { showFormError(err); return; }
-    setFormBusy(true);
-    try {
-      await saveRecord(record);
-      $('dlg-record').close();
-      toast('저장했습니다.');
-    } catch (err) {
-      showFormError(err);
-    } finally {
-      setFormBusy(false);
-    }
-  }
+  /* ========== 삭제 확인 ========== */
+
+  const confirmState = { record: null, version: null, busy: false };
 
   function openDeleteConfirm(record) {
     if (!ensureWritable()) return;
-    confirmState.record = record;
-    $('cf-text').textContent = record.type === 'visit'
-      ? fmtDate(record.visitedAt) + ' 방문 기록을 삭제합니다. 되돌릴 수 없습니다.'
+    Object.assign(confirmState, { record: record, version: state.serverVersion });
+    $('cf-text').textContent = record.type === 'trip'
+      ? '여행 "' + tripTitle(record) + '"을(를) 삭제합니다. 되돌릴 수 없습니다. 장소 기록은 지워지지 않습니다.'
       : '장소 "' + record.name + '"을(를) 삭제합니다. 되돌릴 수 없습니다.';
     $('cf-error').hidden = true;
     setConfirmBusy(false);
@@ -1049,11 +1703,17 @@
 
   async function confirmDelete() {
     if (confirmState.busy) return;
+    const record = confirmState.record;
     setConfirmBusy(true);
     try {
-      await deleteRecord(confirmState.record.id);
-      $('dlg-confirm').close();
-      toast('삭제했습니다.');
+      await perform({ id: record.id, remove: true, base: record.raw, version: confirmState.version }, {
+        done: () => {
+          $('dlg-confirm').close();
+          if (record.type === 'trip') closeTrip();
+          toast('삭제했습니다.');
+        },
+        kept: () => { $('dlg-confirm').close(); toast(KEPT_TEXT); },
+      });
     } catch (err) {
       $('cf-error').textContent = err.message;
       $('cf-error').hidden = false;
@@ -1062,7 +1722,7 @@
     }
   }
 
-  /* ========== 설정 (쓰기 토큰 · 백업) ========== */
+  /* ========== 설정 (쓰기 토큰 · 새로고침 · 백업) ========== */
 
   function maskToken(token) {
     return token.length < 8 ? '•'.repeat(token.length) : token.slice(0, 2) + '•'.repeat(6) + token.slice(-2);
@@ -1108,6 +1768,12 @@
     toast('토큰을 지웠습니다.');
   }
 
+  /** 설정을 닫고 서버에서 전체를 다시 받는다(결과 안내가 설정 창에 가리지 않게). */
+  function refreshNow() {
+    $('dlg-settings').close();
+    sync({ announce: true });
+  }
+
   /** 백업용: 서버에서 받은 레코드 원본 전체를 파일로 내려받는다. */
   function exportJson() {
     const doc = { exportedAt: nowISO(), places: state.raw };
@@ -1124,41 +1790,64 @@
   /* ========== 초기화 ========== */
 
   function bindEvents() {
-    document.querySelectorAll('.mode-btn').forEach((btn) => btn.addEventListener('click', () => setMode(btn.dataset.mode)));
-    $('btn-refresh').addEventListener('click', () => sync({ announce: true }));
-    $('btn-settings').addEventListener('click', () => openSettings(''));
-    $('banner-action').addEventListener('click', () => { if (bannerAction) bannerAction(); });
+    const onClick = (id, handler) => $(id).addEventListener('click', handler);
+    const reToken = () => openSettings('토큰을 다시 입력한 뒤 닫고 저장을 다시 눌러 주세요.');
+    const keepWhileBusy = (dialogId, formState) => $(dialogId).addEventListener('cancel', (event) => { if (formState.busy) event.preventDefault(); });
+
+    document.querySelectorAll('[data-tab]').forEach((btn) => btn.addEventListener('click', () => setTab(btn.dataset.tab)));
+    document.querySelectorAll('[data-mode]').forEach((btn) => btn.addEventListener('click', () => setMode(btn.dataset.mode)));
+    document.querySelectorAll('[data-filter]').forEach((btn) => btn.addEventListener('click', () => {
+      state.tripFilter = btn.dataset.filter;
+      renderTrips();
+    }));
+    onClick('btn-new-trip', () => openTripForm(null, null));
+    onClick('btn-settings', () => openSettings(''));
+    onClick('banner-action', () => { if (bannerAction) bannerAction(); });
 
     $('search-input').addEventListener('input', renderSearchResults);
-    $('search-input').addEventListener('keydown', (event) => {
-      if (event.key !== 'Enter') return;
-      const first = searchRegions($('search-input').value)[0];
-      if (first) pickSearchResult(first);
-    });
+    $('search-input').addEventListener('keydown', (event) => onSearchEnter(event, $('search-input'), pickSearchResult));
     $('sort-select').addEventListener('change', () => { state.sort = $('sort-select').value; renderRegionList(); });
 
-    $('detail-back').addEventListener('click', clearSelection);
-    $('btn-add-visit').addEventListener('click', () => openRecordForm('visit', null));
-    $('btn-add-place').addEventListener('click', () => openRecordForm('place', null));
+    onClick('region-back', clearSelection);
+    onClick('btn-add-region-trip', () => openTripForm(null, state.selected));
+    onClick('btn-add-place', () => openPlaceForm(null));
 
-    $('record-form').addEventListener('submit', submitRecordForm);
-    $('rf-cancel').addEventListener('click', () => $('dlg-record').close());
-    $('rf-error-token').addEventListener('click', () => openSettings('토큰을 다시 입력한 뒤 닫고 저장을 다시 눌러 주세요.'));
-    $('dlg-record').addEventListener('cancel', (event) => { if (form.busy) event.preventDefault(); });
+    onClick('trip-back', closeTrip);
+    onClick('trip-like', toggleLiked);
+    onClick('trip-edit', () => { const trip = currentTrip(); if (trip) openTripForm(trip, null); });
+    onClick('trip-delete', () => { const trip = currentTrip(); if (trip) openDeleteConfirm(trip); });
 
-    $('cf-ok').addEventListener('click', confirmDelete);
-    $('cf-cancel').addEventListener('click', () => $('dlg-confirm').close());
-    $('dlg-confirm').addEventListener('cancel', (event) => { if (confirmState.busy) event.preventDefault(); });
+    $('trip-form').addEventListener('submit', (event) => submitForm(event, 'tf', 'dlg-trip', tripForm, readTripForm));
+    $('tf-start').addEventListener('change', onStartDateChange);
+    $('tf-search').addEventListener('input', () => { showSearchNote(''); renderFormSearch(); });
+    $('tf-search').addEventListener('keydown', (event) => onSearchEnter(event, $('tf-search'), addTripRegion));
+    onClick('tf-cancel', () => $('dlg-trip').close());
+    onClick('tf-error-token', reToken);
+    keepWhileBusy('dlg-trip', tripForm);
+
+    $('place-form').addEventListener('submit', (event) => submitForm(event, 'pf', 'dlg-place', placeForm, readPlaceForm));
+    onClick('pf-cancel', () => $('dlg-place').close());
+    onClick('pf-error-token', reToken);
+    keepWhileBusy('dlg-place', placeForm);
+
+    onClick('cf-ok', confirmDelete);
+    onClick('cf-cancel', () => $('dlg-confirm').close());
+    keepWhileBusy('dlg-confirm', confirmState);
+
+    onClick('cx-mine', resolveMine);
+    onClick('cx-keep', resolveKeep);
+    keepWhileBusy('dlg-conflict', conflict);
 
     $('token-form').addEventListener('submit', saveToken);
-    $('st-token-clear').addEventListener('click', clearToken);
-    $('st-export').addEventListener('click', exportJson);
-    $('st-close').addEventListener('click', () => $('dlg-settings').close());
+    onClick('st-token-clear', clearToken);
+    onClick('btn-refresh', refreshNow);
+    onClick('st-export', exportJson);
+    onClick('st-close', () => $('dlg-settings').close());
 
-    // 기기를 돌리면(세로↔가로) 지도 전체가 다시 화면에 들어오게 맞춘다.
+    // 기기를 돌리면(세로↔가로) 지도가 다시 화면에 들어오게 맞춘다.
     window.matchMedia('(orientation: portrait)').addEventListener('change', () => {
       if (!map) return;
-      setTimeout(() => { map.invalidateSize(); fitModeView(); renderLabels(); }, 200);
+      setTimeout(() => { map.invalidateSize(); focusMap(); renderLabels(); }, 200);
     });
 
     // 다른 기기에서 바뀐 내용 받아오기: 탭이 다시 보일 때, 폼이 열려 있지 않으면 조용히 다시 받는다.
@@ -1168,10 +1857,27 @@
     });
   }
 
+  /** 범례: 미방문 · 별점 없음 · 별점 세 단계(색 사이의 숫자가 경계 점수) */
+  function buildLegend() {
+    const swatch = (color, extraClass) => {
+      const node = h('i', 'legend__swatch' + (extraClass ? ' ' + extraClass : ''));
+      node.style.background = color;
+      return node;
+    };
+    const item = (...parts) => { const node = h('span', 'legend__item'); node.append(...parts); return node; };
+    $('legend').append(
+      item(swatch(COLOR.land, 'legend__swatch--line'), '미방문'),
+      item(swatch(FILL.none.color), '별점 없음'),
+      item('별점', swatch(FILL.low.color), h('span', 'legend__num', '3.5'), swatch(FILL.mid.color), h('span', 'legend__num', '4.5'), swatch(FILL.high.color))
+    );
+    $('legend').setAttribute('aria-label', '지도 색 범례: 미방문, 별점 없음, 평균 별점 3.5 미만, 3.5 이상 4.5 미만, 4.5 이상');
+  }
+
   function buildStaticParts() {
-    KINDS.forEach(([value, label]) => { const opt = h('option', '', label); opt.value = value; $('rf-kind').append(opt); });
-    LEVEL_COLORS.forEach((color) => { const sw = h('i', 'legend__swatch'); sw.style.background = color; $('legend-ramp').append(sw); });
-    buildStarInput();
+    KINDS.forEach(([value, label]) => { const opt = h('option', '', label); opt.value = value; $('pf-kind').append(opt); });
+    placeForm.stars = starInput('별점', '별을 눌러 주세요', false);
+    $('pf-stars').append(placeForm.stars.node);
+    buildLegend();
   }
 
   async function fetchJson(url) {

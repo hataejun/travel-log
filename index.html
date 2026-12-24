@@ -13,10 +13,12 @@
 
 <header class="topbar">
   <h1 class="topbar__title">도윤이 가족 여행 기록</h1>
-  <div class="topbar__actions">
-    <button type="button" id="btn-refresh" class="btn">새로고침</button>
-    <button type="button" id="btn-settings" class="btn">설정</button>
-  </div>
+  <nav class="seg topbar__tabs" aria-label="화면 고르기">
+    <button type="button" class="seg__btn is-active" data-tab="map" aria-pressed="true">지도</button>
+    <button type="button" class="seg__btn" data-tab="trips" aria-pressed="false">여행</button>
+  </nav>
+  <button type="button" id="btn-new-trip" class="btn btn--primary topbar__new">+ 여행 기록</button>
+  <button type="button" id="btn-settings" class="btn topbar__settings">설정</button>
 </header>
 
 <div id="banner" class="banner" role="status" hidden>
@@ -24,44 +26,38 @@
   <button type="button" id="banner-action" class="btn btn--small"></button>
 </div>
 
-<main class="layout">
+<main class="layout" id="layout" data-screen="map">
   <section class="map-wrap" aria-label="여행 지도">
     <div id="map"></div>
 
-    <div class="modes" role="group" aria-label="지도 종류">
-      <button type="button" class="mode-btn is-active" data-mode="kr" aria-pressed="true">국내</button>
-      <button type="button" class="mode-btn" data-mode="world" aria-pressed="false">세계</button>
+    <div class="seg modes" role="group" aria-label="지도 종류">
+      <button type="button" class="seg__btn is-active" data-mode="kr" aria-pressed="true">국내</button>
+      <button type="button" class="seg__btn" data-mode="world" aria-pressed="false">세계</button>
     </div>
 
     <div id="hover-pill" class="hover-pill" hidden></div>
 
-    <div class="legend" aria-label="지도 색 범례">
-      <span class="legend__item"><i class="legend__swatch legend__swatch--none"></i>미방문</span>
-      <span class="legend__item">
-        평균 별점 <span class="legend__num">1</span>
-        <span id="legend-ramp" class="legend__ramp"></span>
-        <span class="legend__num">5</span>
-      </span>
-    </div>
+    <div id="legend" class="legend" role="group" aria-label="지도 색 범례"></div>
   </section>
 
   <aside class="panel" id="panel" aria-label="여행 기록">
 
+    <!-- 지도 탭: 통계 · 지역 검색 · 다녀온 지역 -->
     <div id="view-home">
       <dl class="stats">
         <div class="stat stat--wide">
-          <dt>방문 시·군</dt>
+          <dt>다녀온 시·군</dt>
           <dd><strong id="stat-kr">0</strong> / <span id="stat-kr-total">-</span></dd>
           <div class="progress" aria-hidden="true"><div id="stat-kr-bar" class="progress__bar"></div></div>
         </div>
-        <div class="stat"><dt>방문 국가</dt><dd><strong id="stat-world">0</strong></dd></div>
-        <div class="stat"><dt>방문 기록</dt><dd><strong id="stat-visits">0</strong></dd></div>
+        <div class="stat"><dt>해외 나라</dt><dd><strong id="stat-world">0</strong></dd></div>
+        <div class="stat"><dt>여행</dt><dd><strong id="stat-trips">0</strong></dd></div>
         <div class="stat"><dt>장소</dt><dd><strong id="stat-places">0</strong></dd></div>
       </dl>
 
       <div class="search">
-        <label class="field__label" for="search-input">지역 검색</label>
-        <input type="search" id="search-input" class="input" placeholder="예: 제천, 수원, 일본"
+        <label class="field__label search__label" for="search-input">지역 검색</label>
+        <input type="search" id="search-input" class="input" placeholder="지역 검색 (예: 제천, 수원, 일본)"
                autocomplete="off" autocorrect="off" spellcheck="false" enterkeyhint="search">
         <ul id="search-results" class="search__results" hidden></ul>
       </div>
@@ -71,7 +67,7 @@
         <label class="sort">
           <span class="visually-hidden">정렬</span>
           <select id="sort-select" class="input input--compact">
-            <option value="recent">최근 방문</option>
+            <option value="recent">최근 여행</option>
             <option value="rating">별점</option>
             <option value="name">이름</option>
           </select>
@@ -81,16 +77,17 @@
       <p id="list-empty" class="empty" hidden></p>
     </div>
 
-    <div id="view-detail" hidden>
-      <button type="button" id="detail-back" class="btn btn--quiet">← 전체 목록</button>
-      <h2 id="detail-name" class="detail__name"></h2>
-      <p id="detail-summary" class="detail__summary"></p>
+    <!-- 지도 탭: 지역 상세 -->
+    <div id="view-region" class="view-detail" hidden>
+      <button type="button" id="region-back" class="btn btn--quiet">← 전체 목록</button>
+      <h2 id="region-name" class="detail__name"></h2>
+      <p id="region-summary" class="detail__summary"></p>
 
       <div class="section-head">
-        <h3 class="section-title">방문 기록 <span id="visit-count" class="count"></span></h3>
-        <button type="button" id="btn-add-visit" class="btn btn--primary">+ 방문 기록</button>
+        <h3 class="section-title">여행 <span id="region-trip-count" class="count"></span></h3>
+        <button type="button" id="btn-add-region-trip" class="btn btn--primary">+ 이 지역으로 여행 기록</button>
       </div>
-      <ul id="visit-list" class="record-list"></ul>
+      <ul id="region-trips" class="trip-list"></ul>
 
       <div class="section-head">
         <h3 class="section-title">장소 <span id="place-count" class="count"></span></h3>
@@ -99,58 +96,139 @@
       <ul id="place-list" class="record-list"></ul>
     </div>
 
+    <!-- 여행 탭: 여행 목록 -->
+    <div id="view-trips" hidden>
+      <div class="section-head section-head--first">
+        <h2 class="section-title">여행 <span id="trips-count" class="count"></span></h2>
+        <div class="seg" role="group" aria-label="여행 거르기">
+          <button type="button" class="seg__btn is-active" data-filter="all" aria-pressed="true">전체</button>
+          <button type="button" class="seg__btn" data-filter="liked" aria-pressed="false">좋았던 여행</button>
+        </div>
+      </div>
+      <div id="trip-groups"></div>
+      <p id="trips-empty" class="empty" hidden></p>
+    </div>
+
+    <!-- 여행 상세 -->
+    <div id="view-trip" class="view-detail" hidden>
+      <button type="button" id="trip-back" class="btn btn--quiet"></button>
+      <h2 id="trip-title" class="detail__name"></h2>
+      <p id="trip-period" class="detail__summary"></p>
+      <div class="trip-actions">
+        <button type="button" id="trip-like" class="btn like-btn" aria-pressed="false"></button>
+        <button type="button" id="trip-edit" class="btn">수정</button>
+        <button type="button" id="trip-delete" class="btn btn--danger">삭제</button>
+      </div>
+
+      <div class="section-head">
+        <h3 class="section-title">다녀온 지역 <span id="trip-region-count" class="count"></span></h3>
+      </div>
+      <ul id="trip-regions" class="region-list"></ul>
+
+      <div id="trip-memo-box" hidden>
+        <div class="section-head"><h3 class="section-title">메모</h3></div>
+        <p id="trip-memo" class="memo"></p>
+      </div>
+    </div>
+
   </aside>
 </main>
 
-<!-- 방문 기록 · 장소 폼 -->
-<dialog id="dlg-record" class="modal" aria-labelledby="rf-title">
-  <form id="record-form" class="modal__body" novalidate>
-    <h2 id="rf-title" class="modal__title"></h2>
-    <p id="rf-region" class="modal__sub"></p>
+<!-- 여행 폼 -->
+<dialog id="dlg-trip" class="modal" aria-labelledby="tf-heading">
+  <form id="trip-form" class="modal__body modal__body--sticky" novalidate>
+    <h2 id="tf-heading" class="modal__title"></h2>
 
-    <div class="field" id="rf-name-field">
-      <label class="field__label" for="rf-name">이름</label>
-      <input type="text" id="rf-name" class="input" maxlength="80" autocomplete="off" placeholder="예: 시장 칼국수집">
-    </div>
-
-    <div class="field" id="rf-kind-field">
-      <label class="field__label" for="rf-kind">유형</label>
-      <select id="rf-kind" class="input"></select>
+    <div class="field date-pair">
+      <div>
+        <label class="field__label" for="tf-start">시작일</label>
+        <input type="date" id="tf-start" class="input">
+      </div>
+      <div>
+        <label class="field__label" for="tf-end">종료일</label>
+        <input type="date" id="tf-end" class="input">
+      </div>
     </div>
 
     <div class="field">
-      <span class="field__label" id="rf-stars-label">별점</span>
-      <div class="star-row">
-        <div id="rf-stars" class="star-input" role="group" aria-labelledby="rf-stars-label"></div>
-        <span id="rf-rating-text" class="star-row__text" aria-live="polite"></span>
-      </div>
+      <label class="field__label" for="tf-search">다녀온 지역 <span id="tf-region-count" class="count"></span></label>
+      <input type="search" id="tf-search" class="input" placeholder="지역 이름으로 찾아 담기 (예: 속초, 일본)"
+             autocomplete="off" autocorrect="off" spellcheck="false" enterkeyhint="search">
+      <ul id="tf-results" class="search__results" hidden></ul>
+      <span id="tf-search-note" class="field__note" aria-live="polite" hidden></span>
+      <ul id="tf-regions" class="trip-rows"></ul>
+    </div>
+
+    <div class="field">
+      <label class="field__label" for="tf-title">제목 (선택)</label>
+      <input type="text" id="tf-title" class="input" maxlength="60" autocomplete="off">
+    </div>
+
+    <div class="field">
+      <label class="check" for="tf-liked">
+        <input type="checkbox" id="tf-liked">
+        <span>좋았어요 <span class="check__note">특히 좋았던 여행에 표시합니다</span></span>
+      </label>
+    </div>
+
+    <div class="field">
+      <label class="field__label" for="tf-memo">메모 (선택)</label>
+      <textarea id="tf-memo" class="input" rows="3" maxlength="1000"></textarea>
+    </div>
+
+    <div id="tf-error" class="form-error" role="alert" hidden>
+      <span id="tf-error-text"></span>
+      <button type="button" id="tf-error-token" class="btn btn--small" hidden>토큰 다시 입력</button>
+    </div>
+
+    <div class="modal__actions modal__actions--sticky">
+      <button type="button" id="tf-cancel" class="btn">취소</button>
+      <button type="submit" id="tf-submit" class="btn btn--primary">저장</button>
+    </div>
+  </form>
+</dialog>
+
+<!-- 장소 폼 -->
+<dialog id="dlg-place" class="modal" aria-labelledby="pf-heading">
+  <form id="place-form" class="modal__body" novalidate>
+    <h2 id="pf-heading" class="modal__title"></h2>
+    <p id="pf-region" class="modal__sub"></p>
+
+    <div class="field">
+      <label class="field__label" for="pf-name">이름</label>
+      <input type="text" id="pf-name" class="input" maxlength="80" autocomplete="off" placeholder="예: 시장 칼국수집">
+    </div>
+
+    <div class="field">
+      <label class="field__label" for="pf-kind">유형</label>
+      <select id="pf-kind" class="input"></select>
+    </div>
+
+    <div class="field">
+      <span class="field__label">별점</span>
+      <div id="pf-stars"></div>
       <span class="field__note">같은 별을 한 번 더 누르면 반 개가 됩니다.</span>
     </div>
 
-    <div class="field" id="rf-date-field">
-      <label class="field__label" for="rf-date">방문일</label>
-      <input type="date" id="rf-date" class="input">
-    </div>
-
-    <div class="field" id="rf-city-field">
-      <label class="field__label" for="rf-city">도시 (선택)</label>
-      <input type="text" id="rf-city" class="input" maxlength="40" autocomplete="off" placeholder="비워 두면 국가 단위로 기록됩니다">
-      <div id="rf-city-chips" class="chips" hidden></div>
+    <div class="field" id="pf-city-field">
+      <label class="field__label" for="pf-city">도시 (선택)</label>
+      <input type="text" id="pf-city" class="input" maxlength="40" autocomplete="off" placeholder="비워 두면 나라 단위로 기록됩니다">
+      <div id="pf-city-chips" class="chips" hidden></div>
     </div>
 
     <div class="field">
-      <label class="field__label" for="rf-memo">메모</label>
-      <textarea id="rf-memo" class="input" rows="3" maxlength="1000"></textarea>
+      <label class="field__label" for="pf-memo">메모</label>
+      <textarea id="pf-memo" class="input" rows="3" maxlength="1000"></textarea>
     </div>
 
-    <div id="rf-error" class="form-error" role="alert" hidden>
-      <span id="rf-error-text"></span>
-      <button type="button" id="rf-error-token" class="btn btn--small" hidden>토큰 다시 입력</button>
+    <div id="pf-error" class="form-error" role="alert" hidden>
+      <span id="pf-error-text"></span>
+      <button type="button" id="pf-error-token" class="btn btn--small" hidden>토큰 다시 입력</button>
     </div>
 
     <div class="modal__actions">
-      <button type="button" id="rf-cancel" class="btn">취소</button>
-      <button type="submit" id="rf-submit" class="btn btn--primary">저장</button>
+      <button type="button" id="pf-cancel" class="btn">취소</button>
+      <button type="submit" id="pf-submit" class="btn btn--primary">저장</button>
     </div>
   </form>
 </dialog>
@@ -164,6 +242,24 @@
     <div class="modal__actions">
       <button type="button" id="cf-cancel" class="btn">취소</button>
       <button type="button" id="cf-ok" class="btn btn--danger">삭제</button>
+    </div>
+  </div>
+</dialog>
+
+<!-- 다른 기기와 겹쳤을 때 -->
+<dialog id="dlg-conflict" class="modal modal--narrow" aria-labelledby="cx-title">
+  <div class="modal__body">
+    <h2 id="cx-title" class="modal__title">다른 기기에서 먼저 바꿨습니다</h2>
+    <p id="cx-text" class="modal__sub"></p>
+    <p id="cx-theirs" class="notice" hidden></p>
+    <div id="cx-diff-box" class="conflict-diff" hidden>
+      <p class="conflict-diff__title">내 내용과 다른 부분(다른 기기 쪽)</p>
+      <ul id="cx-diff"></ul>
+    </div>
+    <div id="cx-error" class="form-error" role="alert" hidden></div>
+    <div class="modal__actions modal__actions--stack">
+      <button type="button" id="cx-mine" class="btn btn--primary"></button>
+      <button type="button" id="cx-keep" class="btn"></button>
     </div>
   </div>
 </dialog>
@@ -188,8 +284,14 @@
     </form>
 
     <div class="field">
+      <span class="field__label">최신 기록 받기</span>
+      <button type="button" id="btn-refresh" class="btn">새로고침</button>
+      <span class="field__note">다른 기기에서 남긴 기록을 지금 바로 받아옵니다.</span>
+    </div>
+
+    <div class="field">
       <span class="field__label">백업</span>
-      <button type="button" id="st-export" class="btn">JSON 내보내기</button>
+      <button type="button" id="st-export" class="btn">백업 파일 받기</button>
       <span class="field__note">지금 화면의 기록 전체를 파일로 내려받습니다.</span>
     </div>
 
