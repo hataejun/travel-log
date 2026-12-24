@@ -9,12 +9,22 @@
  *   POST   /api/places       → 장소 1개 upsert (If-Match 는 선택)
  *   DELETE /api/places/:id   → 장소 1개 삭제 (If-Match 는 선택)
  *
+ * 사진(R2). PUBLIC_READ 가 "true" 여도 사진 경로는 언제나 가족 암호가 필요하다.
+ *   PUT    /api/photos/:id/:size  → 사진 파일 1개 올리기. size 는 full(긴 쪽 1600) | thumb(목록용). 본문은 JPEG 바이트
+ *   GET    /api/photos/:id/:size  → 사진 파일 받기(image/jpeg)
+ *   DELETE /api/photos/:id        → 사진 1장(두 크기)을 지운다. 기록이 쓰고 있으면 409
+ *   GET    /api/photos            → 쓰는 용량과, 오래된 쓰이지 않는 사진의 수·용량
+ *   POST   /api/photos/cleanup    → 오래된 쓰이지 않는 사진을 지운다
+ *
  * 바인딩/환경:
  *   DB               D1 데이터베이스 (schema.sql)
  *   WRITE_TOKEN      secret. 가족 암호(이름은 예전 그대로). 읽기·쓰기 요청의 Bearer 값과 비교한다.
  *                    없으면 읽기와 쓰기를 모두 거부한다(503).
  *   ALLOWED_ORIGINS  쉼표 구분 origin 목록. 정확히 일치하는 origin 만 CORS 허용
  *   PUBLIC_READ      정확히 "true" 일 때만 GET 을 암호 없이 연다. 없거나 다른 값이면 비공개(기본).
+ *   PHOTOS           (선택) R2 버킷. 없으면 사진 경로만 503 이고 나머지는 그대로 동작한다.
+ *                    버킷은 공개 접근(r2.dev 주소, 공개 도메인)을 켜지 않는다 — 사진은 이 Worker 를 거쳐서만 나간다.
+ *   PHOTO_LIMIT_BYTES (선택) 사진 전체 용량 상한을 더 낮출 때만 쓴다(바이트). 8GB 보다 크게는 못 한다.
  *   AUTH_LIMITER     (선택) rate limiting 바인딩. 틀린 암호를 되풀이해 보내는 주소를 잠시 막는다.
  *                    바인딩이 없거나 실패해도 인증은 그대로 동작한다.
  */
@@ -32,6 +42,13 @@ const AUTH_FAIL_LIMIT = 10;
 const AUTH_WINDOW_SECONDS = 60;
 const MAX_AUTH_HEADER_LENGTH = 2048;  // 이보다 긴 Authorization 값은 풀어 보지 않고 거절한다
 const MAX_TRACKED_CLIENTS = 5000;     // 실패를 기억해 두는 주소 수의 상한(메모리)
+
+// 사진. 번호는 앱이 만든다(f_ 로 시작). 이 모양이 아니면 받지 않으므로 경로를 조작할 수 없다.
+const PHOTO_ID_RE = /^f_[a-z0-9_]{6,60}$/;
+const PHOTO_MAX_BYTES = { full: 3 * 1024 * 1024, thumb: 400 * 1024 }; // 크기별 파일 1개의 상한
+const PHOTO_TOTAL_BYTES = 8 * 1024 * 1024 * 1024; // 전체 용량 상한(R2 무료 10GB 안쪽). 넘으면 올리기를 거절한다
+const PHOTO_ORPHAN_DAYS = 7;       // 올린 지 이만큼 지났고 어느 기록도 쓰지 않는 사진만 정리 대상이다
+const PHOTO_CLEANUP_BATCH = 100;   // 정리 한 번에 지우는 사진 수(요청 1건의 하위 요청·쿼리 한도 안쪽)
 
 const ALLOW_METHODS = 'GET, PUT, POST, DELETE, OPTIONS';
 const ALLOW_HEADERS = 'authorization, content-type, if-match';
@@ -71,21 +88,10 @@ async function handle(request, env, cors) {
   const path = url.pathname.length > 1 ? url.pathname.replace(/\/+$/, '') : url.pathname;
   const method = request.method.toUpperCase();
 
-  let route = null;
-  let placeId = null;
-  if (path === '/api/places') {
-    route = 'collection';
-  } else if (path.startsWith('/api/places/') && path.indexOf('/', '/api/places/'.length) === -1) {
-    route = 'item';
-    try {
-      placeId = decodeURIComponent(path.slice('/api/places/'.length));
-    } catch (e) {
-      throw new HttpError(400, 'invalid_id', 'id 를 해석할 수 없습니다.');
-    }
-  }
+  const route = matchRoute(path);
   if (!route) throw new HttpError(404, 'not_found', '존재하지 않는 경로입니다.');
 
-  const allowed = route === 'collection' ? ['GET', 'PUT', 'POST', 'OPTIONS'] : ['DELETE', 'OPTIONS'];
+  const allowed = route.methods.concat(['OPTIONS']);
   if (allowed.indexOf(method) === -1) {
     throw new HttpError(405, 'method_not_allowed', '허용되지 않는 메서드입니다.', {
       headers: { Allow: allowed.join(', ') },
@@ -105,21 +111,49 @@ async function handle(request, env, cors) {
 
   // 기록(409 응답에 실리는 최신 문서 포함)은 여기를 통과한 요청에만 나간다.
   // 안전한 쪽이 기본이다: PUBLIC_READ 가 정확히 "true" 일 때만 GET 을 암호 없이 연다.
+  // 사진은 PUBLIC_READ 와 상관없이 언제나 암호가 필요하다(아이 얼굴이 나올 수 있다).
   const secret = familySecret(env);
-  if (method !== 'GET' || env.PUBLIC_READ !== 'true') {
+  if (route.photo || method !== 'GET' || env.PUBLIC_READ !== 'true') {
     await requireAuth(request, env, secret);
   }
+
+  // 여기부터는 암호가 확인된 요청이다. 사진 번호 검사와 "있다/없다" 응답도 인증 뒤에만 나간다.
+  if (route.photo) return handlePhoto(route, method, request, env, cors);
 
   if (method === 'GET') return getPlaces(env, cors);
   if (method === 'PUT') return putPlaces(request, env, cors);
   if (method === 'POST') return upsertPlace(request, env, cors);
-  return deletePlace(request, env, cors, placeId);
+  return deletePlace(request, env, cors, route.placeId);
+}
+
+/** 경로 → { methods, ... }. 모르는 경로는 null. 사진 경로의 번호는 여기서 풀지 않고(퍼센트 인코딩 그대로) 인증 뒤에 검사한다. */
+function matchRoute(path) {
+  if (path === '/api/places') return { methods: ['GET', 'PUT', 'POST'] };
+  if (path.startsWith('/api/places/') && path.indexOf('/', '/api/places/'.length) === -1) {
+    let placeId;
+    try {
+      placeId = decodeURIComponent(path.slice('/api/places/'.length));
+    } catch (e) {
+      throw new HttpError(400, 'invalid_id', 'id 를 해석할 수 없습니다.');
+    }
+    return { methods: ['DELETE'], placeId: placeId };
+  }
+  if (path === '/api/photos') return { photo: 'usage', methods: ['GET'] };
+  if (path === '/api/photos/cleanup') return { photo: 'cleanup', methods: ['POST'] };
+  if (path.startsWith('/api/photos/')) {
+    const parts = path.slice('/api/photos/'.length).split('/');
+    if (parts.length === 1) return { photo: 'item', methods: ['DELETE'], id: parts[0] };
+    if (parts.length === 2) return { photo: 'file', methods: ['GET', 'PUT'], id: parts[0], size: parts[1] };
+  }
+  return null;
 }
 
 /* ------------------------------------------------------------------ 핸들러 */
 
 async function getPlaces(env, cors) {
   const doc = await readDocument(env);
+  // 앱은 이 값이 true 일 때만 사진 넣기를 보여 준다. 버킷이 묶여 있고 사진 목록 테이블(schema.sql)도 있어야 한다.
+  doc.photosEnabled = hasBucket(env) && (await hasPhotoTable(env));
   return documentResponse(200, doc, cors);
 }
 
@@ -183,6 +217,9 @@ async function upsertPlace(request, env, cors) {
   const now = new Date().toISOString();
   const statements = [];
   if (expected !== null) statements.push(versionGuard(db, expected));
+  // 이 저장으로 기록에 새로 들어오는 사진은 서버에 살아 있어야 한다(사진 지우기와 겹쳐도 없는 사진을 가리키지 않게).
+  const photoIds = hasBucket(env) ? photoIdsOf(place) : [];
+  if (photoIds.length) statements.push(photoGuard(db, place.id, photoIds));
   statements.push(
     db
       .prepare(
@@ -194,7 +231,18 @@ async function upsertPlace(request, env, cors) {
   statements.push(bumpVersion(db, now));
   statements.push(db.prepare('SELECT k, v FROM meta'));
 
-  const results = await runGuardedBatch(env, statements, expected);
+  let results;
+  try {
+    results = await runGuardedBatch(env, statements, expected);
+  } catch (err) {
+    // version 불일치(409)가 먼저다. 그게 아니면 사진 가드에 걸렸는지 실제로 다시 읽어 판정한다.
+    if (err instanceof HttpError || !photoIds.length) throw err;
+    const missing = await missingPhotos(env, place.id, photoIds);
+    if (!missing.length) throw err;
+    throw new HttpError(422, 'photo_missing', '기록에 넣은 사진 중 서버에 없는 것이 있습니다. 다른 기기에서 지웠을 수 있습니다.', {
+      body: { missing: missing },
+    });
+  }
   const meta = metaFromRows(results[results.length - 1].results);
   return json(
     existing ? 200 : 201,
@@ -225,6 +273,325 @@ async function deletePlace(request, env, cors, id) {
   return json(200, { version: meta.version, updatedAt: meta.updatedAt, deleted: id }, cors, {
     ETag: etag(meta.version),
   });
+}
+
+/* ------------------------------------------------------------------ 사진 (R2 + D1 photo_files) */
+
+/**
+ * 사진 파일은 R2 에, 그 목록(번호·크기·내용 지문·올린 때)은 D1 의 photo_files 에 둔다.
+ * 지켜야 할 순서:
+ *   올리기  D1 에 행을 먼저 넣고(용량 상한과 덮어쓰기 금지를 이 한 문장이 판정한다) 그다음 R2 에 넣는다.
+ *           → photo_files 는 언제나 R2 에 있는 것을 모두 담는다(용량을 적게 세지 않고, 정리가 놓치는 파일이 없다).
+ *   지우기  D1 에서 "어느 기록도 쓰지 않을 때만" 지움 표시(deleted_at)를 하고 → R2 에서 지우고 → 행을 지운다.
+ *           기록 저장(POST)은 새로 넣는 사진이 살아 있는지를 같은 D1 트랜잭션에서 확인한다(photoGuard).
+ *           D1 이 한 번에 하나씩 쓰므로, "쓰는지 확인"과 "기록 저장"이 엇갈려 기록이 지워진 사진을 가리키는 일이 없다.
+ *           R2 삭제가 실패하면 지움 표시가 남아 다음 지우기·정리 때 다시 지운다.
+ */
+
+function hasBucket(env) {
+  return !!env.PHOTOS && typeof env.PHOTOS.get === 'function';
+}
+
+async function hasPhotoTable(env) {
+  const row = await env.DB.prepare("SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = 'photo_files'").first();
+  return !!row;
+}
+
+function photoKey(id, size) {
+  return 'photos/' + id + '/' + size + '.jpg';
+}
+
+/** 기록 속에서 사진 번호를 찾을 때 쓰는 글자: JSON 안의 "f_…" (따옴표 포함) */
+function quotedId(id) {
+  return '"' + id + '"';
+}
+
+/** 전체 용량 상한. PHOTO_LIMIT_BYTES 로는 낮출 수만 있다. */
+function photoLimit(env) {
+  const custom = Number(env.PHOTO_LIMIT_BYTES);
+  return Number.isFinite(custom) && custom > 0 ? Math.min(custom, PHOTO_TOTAL_BYTES) : PHOTO_TOTAL_BYTES;
+}
+
+async function handlePhoto(route, method, request, env, cors) {
+  if (!hasBucket(env)) {
+    throw new HttpError(503, 'photos_disabled', '이 서버에는 사진 저장 공간이 연결되어 있지 않습니다.');
+  }
+  if (route.id !== undefined && !PHOTO_ID_RE.test(route.id)) {
+    throw new HttpError(400, 'invalid_photo_id', '사진 번호가 올바르지 않습니다.');
+  }
+  if (route.size !== undefined && !Object.prototype.hasOwnProperty.call(PHOTO_MAX_BYTES, route.size)) {
+    throw new HttpError(400, 'invalid_photo_size', '사진 크기는 full 또는 thumb 이어야 합니다.');
+  }
+  try {
+    if (route.photo === 'usage') return await photoUsage(env, cors);
+    if (route.photo === 'cleanup') return await cleanupPhotos(env, cors);
+    if (route.photo === 'item') return await deletePhoto(env, cors, route.id);
+    if (method === 'PUT') return await putPhoto(request, env, cors, route.id, route.size);
+    return await getPhoto(env, cors, route.id, route.size);
+  } catch (err) {
+    if (err instanceof HttpError) throw err;
+    if (!(await hasPhotoTable(env))) {
+      throw new HttpError(503, 'photos_not_ready', '사진 목록 테이블이 없습니다. schema.sql 을 적용해 주세요.');
+    }
+    throw err;
+  }
+}
+
+async function putPhoto(request, env, cors, id, size) {
+  const max = PHOTO_MAX_BYTES[size];
+  const tooLarge = () => new HttpError(413, 'photo_too_large', '사진 파일이 너무 큽니다(' + Math.round(max / 1024) + 'KB 까지).');
+  if (Number(request.headers.get('Content-Length')) > max) throw tooLarge();
+  const bytes = new Uint8Array(await request.arrayBuffer());
+  if (bytes.length > max) throw tooLarge();
+  // 확장자나 Content-Type 이 아니라 실제 내용의 앞부분으로 JPEG 인지 본다.
+  if (bytes.length < 4 || bytes[0] !== 0xff || bytes[1] !== 0xd8 || bytes[2] !== 0xff) {
+    throw new HttpError(415, 'not_jpeg', 'JPEG 사진만 올릴 수 있습니다.');
+  }
+  // 앱은 사진을 다시 그려 올리므로 촬영 위치가 남지 않는다. 그래도 위치 정보가 든 파일이 오면 받지 않는다.
+  if (jpegHasLocation(bytes)) {
+    throw new HttpError(400, 'photo_has_location', '촬영 위치 정보가 들어 있는 사진은 받지 않습니다.');
+  }
+  const sha = await sha256Hex(bytes);
+  const now = new Date().toISOString();
+  const db = env.DB;
+
+  // 한 문장으로: 전체 용량이 상한 안쪽일 때만, 같은 번호·크기가 아직 없을 때만 행을 넣는다.
+  const inserted = await db
+    .prepare(
+      'INSERT INTO photo_files (id, size, bytes, sha256, created_at) ' +
+        'SELECT ?1, ?2, ?3, ?4, ?5 WHERE (SELECT COALESCE(SUM(bytes), 0) FROM photo_files) + ?3 <= ?6 ' +
+        'ON CONFLICT(id, size) DO NOTHING'
+    )
+    .bind(id, size, bytes.length, sha, now, photoLimit(env))
+    .run();
+  const isNew = inserted.meta.changes > 0;
+  if (!isNew) {
+    const row = await db.prepare('SELECT sha256, deleted_at FROM photo_files WHERE id = ?1 AND size = ?2').bind(id, size).first();
+    if (!row) {
+      throw new HttpError(507, 'photo_storage_full', '사진 저장 공간이 가득 찼습니다. 설정에서 쓰이지 않는 사진을 정리하거나, 사진이 있는 기록을 지운 뒤 다시 올려 주세요.');
+    }
+    // 이미 있는 번호: 같은 내용을 다시 보낸 것(끊긴 뒤의 재시도)만 받아 주고, 다른 내용으로는 덮어쓰지 않는다.
+    if (row.deleted_at || row.sha256 !== sha) {
+      throw new HttpError(409, 'photo_exists', '같은 번호의 다른 사진이 이미 있습니다.');
+    }
+  }
+  // Content-Type 은 보낸 쪽 말이 아니라 서버가 정한다.
+  await env.PHOTOS.put(photoKey(id, size), bytes, { httpMetadata: { contentType: 'image/jpeg' } });
+  return json(isNew ? 201 : 200, { id: id, size: size, bytes: bytes.length }, cors);
+}
+
+async function getPhoto(env, cors, id, size) {
+  const object = await env.PHOTOS.get(photoKey(id, size));
+  if (!object) throw new HttpError(404, 'photo_not_found', '해당 번호의 사진이 없습니다.');
+  const headers = Object.assign(
+    {
+      // 저장된 값이 아니라 서버가 정한 종류로만 내보낸다. 브라우저가 내용을 보고 다른 종류로 풀지 못하게 한다.
+      'Content-Type': 'image/jpeg',
+      'Content-Length': String(object.size),
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+      'X-Robots-Tag': 'noindex, nofollow',
+      'Content-Security-Policy': "default-src 'none'",
+    },
+    cors
+  );
+  return new Response(object.body, { status: 200, headers: headers });
+}
+
+async function deletePhoto(env, cors, id) {
+  const db = env.DB;
+  const now = new Date().toISOString();
+  // "어느 기록도 쓰지 않는다"는 확인과 지움 표시를 한 문장(한 트랜잭션)으로 한다.
+  // 기록의 어느 자리에 있든(앱이 모르는 필드 포함) 번호가 보이면 쓰는 것으로 본다.
+  const marked = await db
+    .prepare(
+      'UPDATE photo_files SET deleted_at = COALESCE(deleted_at, ?2) ' +
+        'WHERE id = ?1 AND NOT EXISTS (SELECT 1 FROM places WHERE instr(data, ?3) > 0)'
+    )
+    .bind(id, now, quotedId(id))
+    .run();
+  if (!marked.meta.changes) {
+    const row = await db
+      .prepare('SELECT EXISTS (SELECT 1 FROM places WHERE instr(data, ?1) > 0) AS used')
+      .bind(quotedId(id))
+      .first();
+    if (row && row.used) {
+      throw new HttpError(409, 'photo_in_use', '기록에서 쓰고 있는 사진은 지울 수 없습니다.');
+    }
+    // 이미 없는 사진: 지운 것으로 답한다(같은 요청을 다시 보내도 성공).
+    return json(200, { deleted: id, existed: false }, cors);
+  }
+  await env.PHOTOS.delete(Object.keys(PHOTO_MAX_BYTES).map(function (size) { return photoKey(id, size); }));
+  await db.prepare('DELETE FROM photo_files WHERE id = ?1 AND deleted_at IS NOT NULL').bind(id).run();
+  return json(200, { deleted: id, existed: true }, cors);
+}
+
+// 기록의 photos 배열에 번호가 적힌 사진들(쓰이는 사진). 요약과 정리 후보를 고를 때 쓴다.
+const USED_PHOTOS_SQL =
+  "SELECT CASE WHEN j.type = 'object' THEN json_extract(j.value, '$.id') END AS id " +
+  "FROM places, json_each(places.data, '$.photos') AS j";
+// 정리 후보: 어느 기록도 쓰지 않고, 올린 지 오래됐거나(?1 = 기준 시각) 지우다 만 것(지움 표시가 남은 것).
+const ORPHANS_SQL =
+  'SELECT id, SUM(bytes) AS bytes FROM photo_files ' +
+  'WHERE id NOT IN (SELECT id FROM (' + USED_PHOTOS_SQL + ') WHERE id IS NOT NULL) ' +
+  'GROUP BY id HAVING MAX(created_at) < ?1 OR COUNT(deleted_at) > 0';
+
+function orphanCutoff() {
+  return new Date(Date.now() - PHOTO_ORPHAN_DAYS * 24 * 60 * 60 * 1000).toISOString();
+}
+
+async function photoSummary(env) {
+  const db = env.DB;
+  const results = await db.batch([
+    db.prepare('SELECT COUNT(DISTINCT id) AS photos, COALESCE(SUM(bytes), 0) AS bytes FROM photo_files'),
+    db.prepare('SELECT COUNT(*) AS photos, COALESCE(SUM(bytes), 0) AS bytes FROM (' + ORPHANS_SQL + ')').bind(orphanCutoff()),
+  ]);
+  const total = results[0].results[0];
+  const unused = results[1].results[0];
+  return {
+    photos: total.photos,
+    bytes: total.bytes,
+    limitBytes: photoLimit(env),
+    unused: { photos: unused.photos, bytes: unused.bytes, olderThanDays: PHOTO_ORPHAN_DAYS },
+  };
+}
+
+async function photoUsage(env, cors) {
+  return json(200, await photoSummary(env), cors);
+}
+
+/** 오래된 쓰이지 않는 사진을 한 번에 PHOTO_CLEANUP_BATCH 장까지 지운다. 지우기 전 확인은 deletePhoto 와 같다. */
+async function cleanupPhotos(env, cors) {
+  const db = env.DB;
+  const now = new Date().toISOString();
+  const found = await db.prepare(ORPHANS_SQL + ' ORDER BY MIN(created_at) LIMIT ?2').bind(orphanCutoff(), PHOTO_CLEANUP_BATCH).all();
+  const candidates = JSON.stringify(found.results.map(function (row) { return row.id; }));
+  let deleted = [];
+  if (found.results.length) {
+    await db
+      .prepare(
+        'UPDATE photo_files SET deleted_at = COALESCE(deleted_at, ?2) ' +
+          'WHERE id IN (SELECT value FROM json_each(?1)) ' +
+          "AND NOT EXISTS (SELECT 1 FROM places WHERE instr(places.data, '\"' || photo_files.id || '\"') > 0)"
+      )
+      .bind(candidates, now)
+      .run();
+    const marked = await db
+      .prepare('SELECT id, size, bytes FROM photo_files WHERE deleted_at IS NOT NULL AND id IN (SELECT value FROM json_each(?1))')
+      .bind(candidates)
+      .all();
+    deleted = marked.results;
+  }
+  const ids = Array.from(new Set(deleted.map(function (row) { return row.id; })));
+  if (ids.length) {
+    await env.PHOTOS.delete(deleted.map(function (row) { return photoKey(row.id, row.size); }));
+    await db
+      .prepare('DELETE FROM photo_files WHERE deleted_at IS NOT NULL AND id IN (SELECT value FROM json_each(?1))')
+      .bind(JSON.stringify(ids))
+      .run();
+  }
+  const bytes = deleted.reduce(function (acc, row) { return acc + row.bytes; }, 0);
+  return json(200, Object.assign({ deleted: { photos: ids.length, bytes: bytes } }, await photoSummary(env)), cors);
+}
+
+/** 기록의 photos 배열에 적힌 사진 번호들(모양이 맞는 것만, 겹치지 않게). */
+function photoIdsOf(place) {
+  if (!Array.isArray(place.photos)) return [];
+  const ids = [];
+  for (const item of place.photos) {
+    const id = item && typeof item === 'object' ? item.id : null;
+    if (typeof id === 'string' && PHOTO_ID_RE.test(id) && ids.indexOf(id) === -1) ids.push(id);
+  }
+  return ids;
+}
+
+// 살아 있는 사진 = 두 크기의 행이 모두 있고 지움 표시가 없다.
+// 저장돼 있는 그 기록이 이미 가리키던 번호는 따지지 않는다(이번 저장으로 새로 들어오는 것만 본다).
+const MISSING_PHOTOS_SQL =
+  'SELECT want.value AS id FROM json_each(?1) AS want ' +
+  'WHERE (SELECT COUNT(*) FROM photo_files f WHERE f.id = want.value AND f.deleted_at IS NULL) < 2 ' +
+  "AND NOT EXISTS (SELECT 1 FROM places p WHERE p.id = ?2 AND instr(p.data, '\"' || want.value || '\"') > 0)";
+
+/** versionGuard 와 같은 방식: 없는 사진을 새로 가리키면 meta.v(NOT NULL)에 NULL 을 넣으려다 batch 전체가 롤백된다. */
+function photoGuard(db, placeId, photoIds) {
+  return db
+    .prepare("INSERT INTO meta (k, v) SELECT 'photo_guard', NULL WHERE EXISTS (" + MISSING_PHOTOS_SQL + ')')
+    .bind(JSON.stringify(photoIds), placeId);
+}
+
+async function missingPhotos(env, placeId, photoIds) {
+  let found;
+  try {
+    found = await env.DB.prepare(MISSING_PHOTOS_SQL).bind(JSON.stringify(photoIds), placeId).all();
+  } catch (err) {
+    if (await hasPhotoTable(env)) throw err;
+    throw new HttpError(503, 'photos_not_ready', '사진 목록 테이블이 없습니다. schema.sql 을 적용해 주세요.');
+  }
+  return found.results.map(function (row) { return row.id; });
+}
+
+async function sha256Hex(bytes) {
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+  let hex = '';
+  for (let i = 0; i < digest.length; i++) hex += digest[i].toString(16).padStart(2, '0');
+  return hex;
+}
+
+/**
+ * JPEG 머리 부분(화소 데이터 앞)의 APP1 조각에 촬영 위치가 들어 있는가.
+ *   Exif: 첫 목록(IFD0)에 GPS 목록을 가리키는 항목(0x8825)이 있으면 위치가 있는 것이다.
+ *   XMP: 글자 안에 GPS 가 보이면 위치가 있는 것으로 본다.
+ * 사파리가 다시 그린 사진에도 크기만 적힌 작은 Exif 가 붙으므로 APP1 이 있다는 것만으로 거절하지 않는다.
+ * 구조가 깨져 읽을 수 없으면 false 다(이 검사는 마지막 안전망이고, 위치를 지우는 일은 앱이 사진을 다시 그려서 한다).
+ */
+function jpegHasLocation(b) {
+  let i = 2;
+  while (i + 4 <= b.length) {
+    if (b[i] !== 0xff) return false;
+    const marker = b[i + 1];
+    if (marker === 0xff) { i += 1; continue; }             // 채움 바이트
+    if (marker === 0xda || marker === 0xd9) return false;   // 화소 데이터 시작 또는 끝
+    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) { i += 2; continue; } // 길이가 없는 조각
+    const length = (b[i + 2] << 8) | b[i + 3];
+    if (length < 2) return false;
+    if (marker === 0xe1 && app1HasLocation(b.subarray(i + 4, Math.min(b.length, i + 2 + length)))) return true;
+    i += 2 + length;
+  }
+  return false;
+}
+
+function app1HasLocation(data) {
+  const startsWith = function (text) {
+    if (data.length < text.length) return false;
+    for (let k = 0; k < text.length; k++) if (data[k] !== text.charCodeAt(k)) return false;
+    return true;
+  };
+  if (startsWith('http://ns.adobe.com/xap/1.0/')) {
+    for (let k = 0; k + 2 < data.length; k++) {
+      if (data[k] === 0x47 && data[k + 1] === 0x50 && data[k + 2] === 0x53) return true; // "GPS"
+    }
+    return false;
+  }
+  if (!startsWith('Exif\0\0')) return false;
+  const tiff = data.subarray(6);
+  if (tiff.length < 8) return false;
+  const little = tiff[0] === 0x49 && tiff[1] === 0x49;
+  if (!little && !(tiff[0] === 0x4d && tiff[1] === 0x4d)) return false;
+  const u16 = function (at) { return little ? tiff[at] | (tiff[at + 1] << 8) : (tiff[at] << 8) | tiff[at + 1]; };
+  const u32 = function (at) {
+    return little
+      ? (tiff[at] | (tiff[at + 1] << 8) | (tiff[at + 2] << 16)) + tiff[at + 3] * 0x1000000
+      : tiff[at] * 0x1000000 + ((tiff[at + 1] << 16) | (tiff[at + 2] << 8) | tiff[at + 3]);
+  };
+  const ifd = u32(4);
+  if (ifd + 2 > tiff.length) return false;
+  const count = u16(ifd);
+  for (let n = 0; n < count; n++) {
+    const at = ifd + 2 + n * 12;
+    if (at + 12 > tiff.length) return false;
+    if (u16(at) === 0x8825) return true; // GPSInfo
+  }
+  return false;
 }
 
 /* ------------------------------------------------------------------ D1 */
@@ -540,9 +907,9 @@ function etag(version) {
 }
 
 function documentResponse(status, doc, cors) {
-  return json(status, { version: doc.version, updatedAt: doc.updatedAt, places: doc.places }, cors, {
-    ETag: etag(doc.version),
-  });
+  const body = { version: doc.version, updatedAt: doc.updatedAt, places: doc.places };
+  if (typeof doc.photosEnabled === 'boolean') body.photosEnabled = doc.photosEnabled;
+  return json(status, body, cors, { ETag: etag(doc.version) });
 }
 
 function json(status, body, cors, extraHeaders) {

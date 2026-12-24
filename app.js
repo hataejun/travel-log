@@ -4,6 +4,7 @@
    빌드 도구 없음. Leaflet 1.9.4 를 타일 없이 경계 도형을 그리는 데만 쓴다.
    기록은 저장 서버(worker/)에 레코드 단위로 POST / DELETE 한다.
    읽기와 쓰기 모두 가족 암호가 있어야 한다. 암호가 확인되기 전에는 기록을 받지도 보여 주지도 않는다.
+   사진은 기기에서 줄여 따로 올리고(/api/photos), 기록에는 사진 번호만 남긴다. 사진도 암호가 있어야 받는다.
    ========================================================================== */
 (function () {
   'use strict';
@@ -82,6 +83,17 @@
   const CAN_HOVER = window.matchMedia('(hover: hover)').matches;
   const COARSE = window.matchMedia('(pointer: coarse)').matches; // 주 입력 장치가 손가락인 기기
   const KEPT_TEXT = '다른 기기의 내용을 그대로 두었습니다.';
+  // 사진: 기록 하나에 10장까지. 올리기 전에 긴 쪽 1600 으로 줄이고 목록용 작은 사진(400)도 만든다.
+  const MAX_PHOTOS = 10;
+  const PHOTO_ID_RE = /^f_[a-z0-9_]{6,60}$/;               // 서버가 받는 사진 번호의 모양과 같다
+  const PHOTO_PX = { full: 1600, thumb: 400 };
+  const PHOTO_QUALITY = { full: 0.82, thumb: 0.72, low: 0.6 }; // low: 줄인 파일이 서버 상한을 넘을 때 한 번 더 낮춘다
+  const PHOTO_MAX_BYTES = { full: 3 * 1024 * 1024, thumb: 400 * 1024 }; // 서버의 파일 크기 상한과 같다
+  const PHOTO_TIMEOUT_MS = 60 * 1000;                       // 사진 올리기·받기는 느린 연결에서도 끝나게 넉넉히
+  const PHOTO_CACHE = { full: 'travel-log:photos-full', thumb: 'travel-log:photos-thumb' }; // 이 기기에 보관하는 곳(Cache Storage)
+  const PHOTO_CACHE_MAX = { full: 60, thumb: 1500 };        // 보관하는 장수의 상한(대략 큰 사진 20MB, 작은 사진 40MB)
+  const PHOTO_MEMORY_MAX = { full: 4, thumb: 300 };         // 다시 그릴 때 쓰려고 잠깐 들고 있는 장수
+  const SWIPE_PX = 40;                                      // 크게 보기에서 손가락을 이만큼 옆으로 밀면 넘긴다
   const GATE_NOTE = '가족 암호를 입력하면 기록을 볼 수 있습니다. 이 기기에서는 처음 한 번만 입력합니다.';
 
   /* ========== 유틸 ========== */
@@ -119,7 +131,25 @@
     return prefix + '_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6).padEnd(4, '0');
   }
 
+  /** 새 사진의 번호(f_ 로 시작). 기록 번호와 달리 뒤쪽 글자를 넉넉히 둔다 — 겹치면 서버가 올리기를 거절한다. */
+  function newPhotoId() {
+    let tail = '';
+    try {
+      const bytes = new Uint8Array(8);
+      window.crypto.getRandomValues(bytes);
+      bytes.forEach((b) => { tail += (b % 36).toString(36); });
+    } catch (err) { tail = Math.random().toString(36).slice(2, 10).padEnd(8, '0'); }
+    return 'f_' + Date.now().toString(36) + '_' + tail;
+  }
+
   function fmtRating(value) { return Number(value).toFixed(1); }
+
+  /** 용량을 읽기 쉽게: 812KB, 3.4MB, 8.0GB */
+  function fmtBytes(n) {
+    const MB = 1024 * 1024;
+    if (n >= 1024 * MB) return (n / (1024 * MB)).toFixed(1) + 'GB';
+    return n >= MB ? (n / MB).toFixed(1) + 'MB' : Math.round(n / 1024) + 'KB';
+  }
 
   function dateParts(iso) {
     const [y, m, d] = iso.split('-').map(Number);
@@ -221,6 +251,7 @@
     token: '',           // 가족 암호. 서버가 맞다고 확인한 것만 담는다. 비어 있으면 기록을 받지도 보여 주지도 않는다
     tokenBase: '',       // 그 암호를 확인받은 서버 주소. 암호는 이 주소로만 보낸다
     tokenKept: false,    // 암호가 이 브라우저에 저장되어 있는가(저장할 수 없는 환경이면 이 탭만 기억한다)
+    photosOn: false,     // 서버가 사진을 쓸 수 있다고 알려 줬는가(GET /api/places 의 photosEnabled). 아니면 사진 넣기를 보이지 않는다
     sort: 'recent',
   };
 
@@ -271,10 +302,24 @@
     if (!raw || typeof raw !== 'object' || typeof raw.id !== 'string' || !raw.id) return null;
     const record = raw.type === 'trip' ? sanitizeTrip(raw) : raw.type === 'place' ? sanitizePlace(raw) : null;
     if (!record) return null;
-    return Object.assign(record, {
+    return Object.assign(record, cleanPhotos(raw.photos), {
       id: raw.id, type: raw.type, memo: cleanText(raw.memo, 1000),
       createdAt: cleanText(raw.createdAt, 40), updatedAt: cleanText(raw.updatedAt, 40), raw: raw,
     });
+  }
+
+  /**
+   * 기록의 photos 를 쓸 수 있는 것(photos: [{ id, w, h, raw }])과 그 밖의 것(unknownPhotos, 원본 그대로)으로 나눈다.
+   * photos 가 없거나 빈 배열이면 둘 다 빈 배열이다. 그 밖의 것은 화면에서만 빼고, 저장할 때 그대로 다시 넣는다.
+   */
+  function cleanPhotos(value) {
+    const photos = [], unknown = [];
+    const side = (n) => (Number.isFinite(n) && n > 0 ? Math.round(n) : 0);
+    (Array.isArray(value) ? value : []).forEach((item) => {
+      const ok = item && typeof item === 'object' && typeof item.id === 'string' && PHOTO_ID_RE.test(item.id) && !photos.some((p) => p.id === item.id);
+      if (ok) photos.push({ id: item.id, w: side(item.w), h: side(item.h), raw: item }); else unknown.push(item);
+    });
+    return { photos: photos, unknownPhotos: unknown };
   }
 
   /** 여행. 경계 데이터에 없는 지역은 화면 계산에서만 빼고 unknownRegions 에 원본 그대로 둔다. */
@@ -458,10 +503,23 @@
     return err;
   }
 
+  // 사진 요청이 거절된 이유(서버가 준 code)를 알기 쉬운 말로
+  const PHOTO_ERRORS = {
+    photo_storage_full: '사진 저장 공간이 가득 찼습니다. 설정에서 쓰이지 않는 사진을 정리하거나, 사진이 있는 기록을 지운 뒤 다시 시도해 주세요.',
+    photos_disabled: '이 서버에서는 아직 사진을 쓸 수 없습니다. 새로 넣은 사진을 빼고 저장해 주세요.',
+    photos_not_ready: '이 서버에서는 아직 사진을 쓸 수 없습니다. 새로 넣은 사진을 빼고 저장해 주세요.',
+    photo_too_large: '사진 파일이 너무 커서 올리지 못했습니다. 그 사진을 빼고 다시 저장해 주세요.',
+    not_jpeg: '서버가 받지 않는 사진 형식입니다. 그 사진을 빼고 다시 저장해 주세요.',
+    photo_has_location: '촬영 위치 정보가 남아 있어 서버가 받지 않았습니다. 그 사진을 빼고 다시 저장해 주세요.',
+    photo_exists: '사진 번호가 겹쳐 새 번호로 바꿨습니다. 저장을 한 번 더 눌러 주세요.',
+    photo_missing: '기록에 넣은 사진 중 서버에 없는 것이 있어 저장하지 못했습니다.',
+  };
+
   /** wait 는 서버가 알려 준 기다릴 시간(초, 모르면 0) */
   function describeHttpError(status, payload, wait) {
     if (status === 401) return '가족 암호가 바뀌어 저장하지 못했습니다. 암호를 다시 입력한 뒤 한 번 더 눌러 주세요.';
     if (status === 403) return '이 주소에서는 저장 서버를 쓸 수 없습니다(허용되지 않은 주소).';
+    if (payload && PHOTO_ERRORS[payload.code]) return PHOTO_ERRORS[payload.code];
     if (status === 409) return '다른 기기에서 먼저 저장했습니다. 설정에서 새로고침한 뒤 다시 시도해 주세요.';
     if (status === 413) return '내용이 너무 깁니다. 메모를 줄여 주세요.';
     if (status === 429) return '이 인터넷 주소에서 틀린 암호가 여러 번 들어와 서버가 잠시 막았습니다. ' + (wait ? '약 ' + wait + '초' : '잠시') + ' 뒤에 다시 시도해 주세요.';
@@ -488,8 +546,9 @@
    * 저장된 암호에 서버가 401 을 주면(암호가 바뀜) 이 기기의 암호와 기록을 치우고 암호 화면으로 간다.
    * ifMatch 가 숫자면 서버 문서가 그 번호일 때만 쓰게 한다(아니면 서버가 409 로 거절).
    * 실패는 한국어 메시지를 담아 던지고, 서버가 준 본문은 err.payload 에 붙인다.
+   * 사진: body 가 Blob 이면 그대로(JPEG) 보내고, opts.blob 이면 성공한 응답을 Blob 으로 돌려준다. opts.timeout 은 기다릴 시간.
    */
-  async function apiRequest(method, path, body, ifMatch, auth) {
+  async function apiRequest(method, path, body, ifMatch, auth, opts) {
     const saved = !auth;
     if (saved) {
       if (state.token && state.tokenBase !== apiBase()) lock('서버 주소가 바뀌었습니다. 가족 암호를 다시 입력해 주세요.');
@@ -497,20 +556,24 @@
       auth = { token: state.token, base: state.tokenBase };
     }
     const headers = { Authorization: 'Bearer ' + encodeURIComponent(auth.token) };
-    if (body !== undefined) headers['Content-Type'] = 'application/json';
+    const binary = typeof Blob !== 'undefined' && body instanceof Blob;
+    if (body !== undefined) headers['Content-Type'] = binary ? 'image/jpeg' : 'application/json';
     if (typeof ifMatch === 'number') headers['If-Match'] = '"' + ifMatch + '"';
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), FETCH_TIMEOUT_MS);
+    const timer = setTimeout(() => ctrl.abort(), (opts && opts.timeout) || FETCH_TIMEOUT_MS);
     let res;
     try {
       res = await fetch(auth.base + path, {
         method: method, headers: headers, cache: 'no-store', signal: ctrl.signal,
-        body: body === undefined ? undefined : JSON.stringify(body),
+        body: body === undefined ? undefined : binary ? body : JSON.stringify(body),
       });
     } catch (err) {
       throw apiError(describeNetworkError(err), 0);
     } finally {
       clearTimeout(timer);
+    }
+    if (res.ok && opts && opts.blob) {
+      try { return await res.blob(); } catch (err) { throw apiError(describeNetworkError(err), 0); } // 받다가 끊김
     }
     let payload = null;
     try { payload = await res.json(); } catch (err) { /* 본문이 없거나 JSON 이 아님 */ }
@@ -557,6 +620,7 @@
       if (!Array.isArray(doc.places)) throw apiError('서버 응답을 이해하지 못했습니다.', 200);
       state.offline = false;
       hideBanner();
+      state.photosOn = doc.photosEnabled === true;
       adoptDocument(doc);
       if (opts.announce) toast('최신 기록을 불러왔습니다.');
     } catch (err) {
@@ -657,6 +721,524 @@
       }
     }
     throw apiError('다른 기기에서 계속 저장하고 있어 끝내지 못했습니다. 잠시 뒤 다시 시도해 주세요.', 409);
+  }
+
+  /* ========== 사진 ========== */
+
+  // 사진 파일은 암호를 실어 fetch 로 받는다(<img src="서버 주소"> 로는 암호를 보낼 수 없다).
+  // 받은 사진은 이 기기에 보관해 두고(Cache Storage, 크기별 장수 상한) 다시 받지 않는다.
+  // 암호를 치울 때(lock) 보관한 것과 화면에 떠 있는 것을 모두 지운다.
+  const photoStore = {
+    epoch: 0,                                      // 암호를 치울 때마다 +1. 그 전에 시작한 받기·보관은 버린다
+    memory: { full: new Map(), thumb: new Map() }, // 번호 → Blob. 목록을 다시 그릴 때 깜빡이지 않게 잠깐 들고 있는 것
+    pending: new Map(),                            // 받고 있는 것: 'thumb/f_…' → Promise
+    watcher: null,                                 // 화면에 보이는지 지켜보는 것(IntersectionObserver)
+  };
+
+  /** 사진 경로. size 를 주지 않으면 사진 1장 전체(지우기)의 경로다. */
+  function photoPath(id, size) { return '/api/photos/' + id + (size ? '/' + size : ''); }
+
+  function photoAlt(name, index, total) { return name + ' 사진 ' + (index + 1) + '/' + total; }
+
+  /** 기록(서버 원본)에 적힌 사진 번호들. 앱이 모르는 모양의 항목도 번호가 맞으면 넣는다. */
+  function photoIdsIn(raw) {
+    return (raw && Array.isArray(raw.photos) ? raw.photos : [])
+      .map((item) => (item && typeof item === 'object' ? item.id : null))
+      .filter((id) => typeof id === 'string' && PHOTO_ID_RE.test(id));
+  }
+
+  function rememberPhoto(id, size, blob) {
+    const held = photoStore.memory[size];
+    held.delete(id);
+    held.set(id, blob);
+    if (held.size > PHOTO_MEMORY_MAX[size]) held.delete(held.keys().next().value);
+  }
+
+  /** 이 기기의 사진 보관함. 쓸 수 없는 환경(오래된 브라우저, 사생활 보호 모드 등)이면 null — 그때는 매번 받는다. */
+  async function photoCache(size) {
+    try { return window.caches ? await window.caches.open(PHOTO_CACHE[size]) : null; } catch (err) { return null; }
+  }
+
+  /** 사진을 이 기기에 보관한다. 상한을 넘으면 먼저 넣은 것부터 버린다. 보관하지 못해도 보여 주는 데는 지장이 없다. */
+  async function keepPhoto(id, size, blob, epoch) {
+    if (epoch !== photoStore.epoch) return;
+    rememberPhoto(id, size, blob);
+    try {
+      const cache = await photoCache(size);
+      if (!cache || epoch !== photoStore.epoch) return;
+      await cache.put(state.tokenBase + photoPath(id, size), new Response(blob, { headers: { 'Content-Type': 'image/jpeg' } }));
+      const keys = await cache.keys();
+      for (const key of keys.slice(0, Math.max(0, keys.length - PHOTO_CACHE_MAX[size]))) await cache.delete(key);
+      if (epoch !== photoStore.epoch) dropPhotoCopies(); // 넣는 사이에 암호를 치웠다
+    } catch (err) { /* 보관 실패(용량 부족 등) */ }
+  }
+
+  /** 이 기기에 보관한 사진을 모두 지운다. */
+  function dropPhotoCopies() {
+    try {
+      if (window.caches) Object.keys(PHOTO_CACHE).forEach((size) => { window.caches.delete(PHOTO_CACHE[size]).catch(() => {}); });
+    } catch (err) { /* 보관함을 쓸 수 없는 환경 */ }
+  }
+
+  /** 서버에서 지운 사진 한 장을 이 기기에서도 지운다. */
+  function dropPhotoCopy(id) {
+    const base = state.tokenBase;
+    Object.keys(PHOTO_CACHE).forEach((size) => {
+      photoStore.memory[size].delete(id);
+      photoCache(size).then((cache) => (cache ? cache.delete(base + photoPath(id, size)) : null)).catch(() => {});
+    });
+  }
+
+  /**
+   * 암호를 치울 때: 들고 있던 사진과 보관한 사진을 지우고, 화면에 떠 있는 사진을 내린다.
+   * 목록과 상세의 사진은 lock 이 화면을 비우면서 사라진다. 여기서는 크게 보기를 닫고, 폼의 사진 칸을 맞춘다 —
+   * 열려 있는 폼은 새로 고른 사진(이 기기에서 방금 고른 것)만 남기고, 닫혀 있는 폼은 비운다.
+   */
+  function forgetPhotos() {
+    photoStore.epoch += 1;
+    photoStore.memory.full.clear();
+    photoStore.memory.thumb.clear();
+    photoStore.pending.clear();
+    dropPhotoCopies();
+    closeViewer();
+    [['dlg-trip', tripForm], ['dlg-place', placeForm]].forEach(([dialogId, form]) => {
+      if (!form.photos) return;
+      if ($(dialogId).open) form.photos.render(); else form.photos.reset();
+    });
+  }
+
+  /** 사진 한 장(Blob). 들고 있는 것 → 보관한 것 → 서버 순으로 찾는다. 같은 사진을 동시에 두 번 받지 않는다. */
+  function loadPhoto(id, size) {
+    const held = photoStore.memory[size].get(id);
+    if (held) return Promise.resolve(held);
+    const key = size + '/' + id;
+    if (!photoStore.pending.has(key)) {
+      const job = fetchPhoto(id, size).finally(() => { if (photoStore.pending.get(key) === job) photoStore.pending.delete(key); });
+      photoStore.pending.set(key, job);
+    }
+    return photoStore.pending.get(key);
+  }
+
+  /** 서버에 닿지 못하는 동안(읽기 전용)에는 보관한 것만 보여 준다. 받는 사이에 암호를 치웠으면 버린다. */
+  async function fetchPhoto(id, size) {
+    const epoch = photoStore.epoch;
+    const locked = () => apiError('암호를 지워 사진을 보여 주지 않습니다.', 401);
+    if (!state.token) throw locked();
+    const cache = await photoCache(size);
+    let blob = null;
+    try {
+      const hit = cache ? await cache.match(state.tokenBase + photoPath(id, size)) : null;
+      if (hit) blob = await hit.blob();
+    } catch (err) { /* 보관한 것을 읽지 못하면 새로 받는다 */ }
+    if (epoch !== photoStore.epoch) throw locked();
+    if (blob) { rememberPhoto(id, size, blob); return blob; }
+    if (state.offline) throw apiError('서버에 연결되지 않아 사진을 받지 못했습니다.', 0);
+    const got = await apiRequest('GET', photoPath(id, size), undefined, undefined, undefined, { blob: true, timeout: PHOTO_TIMEOUT_MS });
+    if (epoch !== photoStore.epoch) throw locked();
+    blob = new Blob([got], { type: 'image/jpeg' }); // 서버가 뭐라고 했든 사진으로만 다룬다
+    keepPhoto(id, size, blob, epoch);
+    return blob;
+  }
+
+  /** Blob 을 그림으로 보여 준다. 만든 주소(blob:)는 그림이 뜨면(또는 실패하면) 바로 놓아 준다. */
+  function showBlob(img, blob) {
+    const url = URL.createObjectURL(blob);
+    img.onload = img.onerror = () => { img.onload = img.onerror = null; URL.revokeObjectURL(url); };
+    img.src = url;
+  }
+
+  /** 화면에 보일 때 채우도록 맡긴다. 지켜볼 방법이 없는 브라우저면 false(바로 채운다). */
+  function watchPhoto(box) {
+    if (!window.IntersectionObserver) return false;
+    if (!photoStore.watcher) {
+      photoStore.watcher = new window.IntersectionObserver((entries) => entries.forEach((entry) => {
+        if (!entry.isIntersecting) return;
+        photoStore.watcher.unobserve(entry.target);
+        if (entry.target.fill) entry.target.fill();
+      }), { rootMargin: '200px' });
+    }
+    photoStore.watcher.observe(box);
+    return true;
+  }
+
+  /**
+   * 사진 한 장의 틀. 자리(크기는 스타일시트가 정한다)를 먼저 잡고, 화면에 보일 때 받아서 채운다.
+   * 받지 못하면(인터넷이 끊겼고 보관한 것도 없음, 서버에 없음) 자리와 짧은 안내만 남는다.
+   * eager 면 보일 때를 기다리지 않는다(크게 보기, 폼).
+   */
+  function photoNode(id, size, alt, extraClass, eager) {
+    const box = h('span', 'photo' + (extraClass ? ' ' + extraClass : ''));
+    const img = h('img', 'photo__img');
+    img.alt = alt;
+    img.draggable = false;
+    box.append(img);
+    const held = photoStore.memory[size].get(id);
+    if (held) { showBlob(img, held); return box; }
+    box.fill = async () => {
+      const epoch = photoStore.epoch;
+      box.fill = null;
+      try {
+        const blob = await loadPhoto(id, size);
+        if (epoch === photoStore.epoch) showBlob(img, blob);
+      } catch (err) {
+        box.append(h('span', 'photo__note', size === 'full' ? '사진을 불러오지 못했습니다.' : '받지 못함'));
+      }
+    };
+    if (eager || !watchPhoto(box)) box.fill();
+    return box;
+  }
+
+  /** 목록 한 줄의 대표 사진(첫 사진). 사진이 없는 기록은 줄을 건드리지 않는다(예전 모양 그대로). */
+  function addRowThumb(btn, record, name) {
+    if (!record.photos.length) return;
+    btn.classList.add('has-thumb');
+    btn.append(photoNode(record.photos[0].id, 'thumb', photoAlt(name, 0, record.photos.length), 'row-thumb'));
+  }
+
+  /* ---------- 상세의 작은 사진들과 크게 보기 ---------- */
+
+  // 크게 보기에서 넘겨 볼 사진들: [{ photo, name(어느 여행·장소의 사진인지), at(그 기록 안의 순서), of(그 기록의 사진 수) }]
+  const viewer = { items: [], at: 0, touch: null };
+
+  function viewerItems(record, name) {
+    return record.photos.map((photo, i) => ({ photo: photo, name: name, at: i, of: record.photos.length }));
+  }
+
+  /** 작은 사진 버튼들. items 는 이 줄에 놓을 것, all 은 누른 뒤 크게 보기에서 넘겨 볼 전체. 버튼 이름은 사진의 대체 글자다. */
+  function photoButtons(items, all) {
+    return items.map((item) => {
+      const li = h('li');
+      const btn = h('button', 'photo-btn');
+      btn.type = 'button';
+      btn.append(photoNode(item.photo.id, 'thumb', photoAlt(item.name, item.at, item.of) + ' 크게 보기'));
+      btn.addEventListener('click', () => openViewer(all, all.indexOf(item)));
+      li.append(btn);
+      return li;
+    });
+  }
+
+  /** 상세 화면의 사진 줄. prefix 는 trip | place. 사진이 없으면 제목까지 숨긴다. */
+  function renderPhotoStrip(prefix, items, all) {
+    $(prefix + '-photos-box').hidden = !items.length;
+    $(prefix + '-photo-count').textContent = items.length ? String(items.length) : '';
+    $(prefix + '-photos').replaceChildren(...photoButtons(items, all));
+  }
+
+  function openViewer(items, at) {
+    if (!items.length) return;
+    viewer.items = items;
+    viewer.at = Math.max(0, at);
+    renderViewer();
+    if (!$('dlg-photo').open) $('dlg-photo').showModal();
+  }
+
+  function renderViewer() {
+    const item = viewer.items[viewer.at];
+    $('pv-caption').textContent = item.name + ' · ' + (item.at + 1) + ' / ' + item.of;
+    $('pv-stage').replaceChildren(photoNode(item.photo.id, 'full', photoAlt(item.name, item.at, item.of), '', true));
+    $('pv-prev').disabled = viewer.at === 0;
+    $('pv-next').disabled = viewer.at === viewer.items.length - 1;
+  }
+
+  function stepViewer(by) {
+    const next = viewer.at + by;
+    if (!$('dlg-photo').open || next < 0 || next >= viewer.items.length) return;
+    viewer.at = next;
+    renderViewer();
+  }
+
+  function closeViewer() {
+    if ($('dlg-photo').open) $('dlg-photo').close();
+    viewer.items = [];
+    viewer.touch = null;
+    $('pv-stage').replaceChildren();
+    $('pv-caption').textContent = '';
+  }
+
+  /* ---------- 올리기 전에 기기에서 줄이기 ---------- */
+
+  /** 긴 쪽이 max 를 넘지 않게 새 캔버스에 그린다(키우지는 않는다). 투명한 곳은 흰색으로 채운다(JPEG 에는 투명이 없다). */
+  function drawScaled(source, w, hgt, max) {
+    const scale = Math.min(1, max / Math.max(w, hgt));
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(w * scale));
+    canvas.height = Math.max(1, Math.round(hgt * scale));
+    const ctx = canvas.getContext('2d');
+    ctx.imageSmoothingQuality = 'high';
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(source, 0, 0, canvas.width, canvas.height);
+    return canvas;
+  }
+
+  function canvasJpeg(canvas, quality) {
+    return new Promise((resolve, reject) => {
+      canvas.toBlob((blob) => (blob && blob.type === 'image/jpeg' ? resolve(blob) : reject(new Error('JPEG 로 만들지 못했습니다.'))), 'image/jpeg', quality);
+    });
+  }
+
+  /**
+   * 고른 파일 하나를 올릴 사진으로 만든다: 긴 쪽 1600 의 큰 사진과 목록용 작은 사진(둘 다 JPEG).
+   * 원본 파일은 올리지 않는다. 그림을 풀어 캔버스에 다시 그린 것만 올리므로 촬영 위치 같은 숨은 정보가 따라가지 않는다.
+   * 브라우저는 <img> 를 사진에 적힌 방향대로 세워서 풀어 주므로(naturalWidth·naturalHeight 도 세운 뒤의 값) 그대로 그리면 방향이 맞는다.
+   * 풀어 놓은 큰 그림과 캔버스는 끝나자마자 놓아 준다(폰에서 여러 장을 이어서 처리해도 메모리가 쌓이지 않게).
+   * 읽을 수 없는 파일(사진이 아님, 이 브라우저가 모르는 형식)이면 던진다.
+   */
+  async function preparePhoto(file) {
+    if (file.type && !/^image\//.test(file.type)) throw new Error('사진이 아닙니다.');
+    const url = URL.createObjectURL(file);
+    const img = document.createElement('img');
+    const canvases = [];
+    try {
+      await new Promise((resolve, reject) => { img.onload = resolve; img.onerror = reject; img.src = url; });
+      if (!img.naturalWidth || !img.naturalHeight) throw new Error('크기를 알 수 없습니다.');
+      const big = drawScaled(img, img.naturalWidth, img.naturalHeight, PHOTO_PX.full);
+      canvases.push(big);
+      let full = await canvasJpeg(big, PHOTO_QUALITY.full);
+      if (full.size > PHOTO_MAX_BYTES.full) full = await canvasJpeg(big, PHOTO_QUALITY.low);
+      const small = drawScaled(big, big.width, big.height, PHOTO_PX.thumb);
+      canvases.push(small);
+      const thumb = await canvasJpeg(small, PHOTO_QUALITY.thumb);
+      if (full.size > PHOTO_MAX_BYTES.full || thumb.size > PHOTO_MAX_BYTES.thumb) throw new Error('줄여도 너무 큽니다.');
+      return { id: newPhotoId(), w: big.width, h: big.height, raw: null, blobs: { full: full, thumb: thumb }, done: { full: false, thumb: false } };
+    } finally {
+      img.onload = img.onerror = null;
+      img.removeAttribute('src');
+      URL.revokeObjectURL(url);
+      canvases.forEach((canvas) => { canvas.width = canvas.height = 0; });
+    }
+  }
+
+  /* ---------- 폼의 사진 칸 (여행 폼과 장소 폼이 하나씩 갖는다) ---------- */
+
+  /**
+   * prefix 는 폼의 id 머리글자(tf, pf).
+   *   items  사진들. 순서가 곧 저장 순서이고 맨 앞이 대표 사진이다.
+   *          저장돼 있던 사진은 raw(기록에 적힌 원본 항목)를, 새로 고른 사진은 blobs(줄인 파일)와 done(크기별로 올렸는가)을 갖는다.
+   *   keep   앱이 모르는 모양의 항목(그대로 다시 저장한다)
+   *   on     이 폼에서 사진을 고칠 수 있는가. 서버가 사진을 쓸 수 있다고 한 때만이고, 아니면 기록의 photos 를 건드리지 않는다.
+   *   base   폼을 열 때 기록에 있던 사진 번호 — 저장 뒤에 쓰이지 않게 됐으면 지운다
+   *   gone   올린(올리다 만) 뒤에 폼에서 뺀 새 사진의 번호 — 마찬가지로 저장 뒤나 폼을 닫을 때 지운다
+   */
+  function photoField(prefix) {
+    const field = { items: [], keep: [], on: false, busy: false, session: 0, base: [], gone: [] };
+    const node = (name) => $(prefix + '-photo' + name);
+    const note = (text) => { node('-note').textContent = text; node('-note').hidden = !text; };
+    const setBusy = (busy) => { field.busy = busy; node('-input').disabled = busy; };
+    const uploaded = (item) => Boolean(item.blobs && (item.done.full || item.done.thumb)); // 새 사진이고, 서버에 (일부라도) 올라가 있다
+
+    function move(from, by) {
+      const item = field.items.splice(from, 1)[0];
+      field.items.splice(from + by, 0, item);
+      note('');
+      field.render();
+    }
+
+    function button(text, label, off, onClick) {
+      const btn = h('button', 'btn btn--small', text);
+      btn.type = 'button';
+      btn.disabled = off;
+      btn.setAttribute('aria-label', label);
+      btn.addEventListener('click', onClick);
+      return btn;
+    }
+
+    field.render = () => {
+      const total = field.items.length;
+      node('-count').textContent = total ? total + '/' + MAX_PHOTOS : '';
+      node('s').replaceChildren(...field.items.map((item, i) => {
+        const li = h('li', 'photo-item');
+        const name = (i + 1) + '번째 사진';
+        let box;
+        if (item.blobs) { // 새로 고른 사진은 줄여 둔 파일로 바로 보여 준다
+          box = h('span', 'photo');
+          const img = h('img', 'photo__img');
+          img.alt = name;
+          box.append(img);
+          showBlob(img, item.blobs.thumb);
+        } else {
+          box = photoNode(item.id, 'thumb', name, '', true);
+        }
+        const side = h('div', 'photo-item__side');
+        const btns = h('div', 'photo-item__btns');
+        btns.append(
+          button('앞으로', name + ' 앞으로 옮기기', i === 0, () => move(i, -1)),
+          button('뒤로', name + ' 뒤로 옮기기', i === total - 1, () => move(i, 1)),
+          button('빼기', name + ' 빼기', false, () => {
+            field.items.splice(i, 1);
+            if (uploaded(item)) field.gone.push(item.id);
+            note('');
+            field.render();
+          })
+        );
+        side.append(h('span', 'photo-item__tag', (i === 0 ? '대표 사진' : name) + (item.blobs ? ' · 새 사진' : '')), btns);
+        li.append(box, side);
+        return li;
+      }));
+    };
+
+    /** 폼을 열 때: 기록의 사진으로 채운다(record 가 없으면 새 기록). 앞서 준비하던 사진은 버린다. */
+    field.open = (record) => {
+      const old = record ? record.raw.photos : undefined;
+      field.close(); // 앞서 닫은 폼의 close 이벤트가 아직 오지 않았을 수 있다
+      field.on = state.photosOn && (old === undefined || Array.isArray(old));
+      field.items = record ? record.photos.map((photo) => ({ id: photo.id, w: photo.w, h: photo.h, raw: photo.raw, blobs: null })) : [];
+      field.keep = record ? record.unknownPhotos : [];
+      field.base = field.items.map((item) => item.id);
+      field.gone = [];
+      node('-field').hidden = !field.on;
+      node('-input').value = '';
+      note('');
+      field.render();
+    };
+
+    /** 들고 있던 사진(줄인 파일 포함)을 놓는다. on 도 꺼서, 다시 열기 전에는 이 칸이 기록의 사진을 바꾸지 못하게 한다. */
+    field.reset = () => {
+      field.session += 1;
+      setBusy(false);
+      Object.assign(field, { on: false, items: [], keep: [], base: [], gone: [] });
+    };
+
+    /**
+     * 폼이 닫힐 때(저장 성공, 취소, Esc): 올렸지만 어느 기록에도 들어가지 못한 새 사진을 서버에서 지우고, 들고 있던 것을 놓는다.
+     * 저장에 성공했으면 그 사진들은 기록에 들어 있으므로 지워지지 않는다.
+     */
+    field.close = () => {
+      sweepPhotos(field.touched().filter((id) => !field.base.includes(id)));
+      field.reset();
+    };
+
+    /**
+     * 고른 파일들을 넣는다. 한 장씩 차례로 줄인다(큰 사진 여러 장을 한꺼번에 풀면 폰의 메모리가 모자란다).
+     * 10장을 넘는 것은 넣지 않고, 읽을 수 없는 파일은 어느 파일인지 알려 준다.
+     */
+    field.add = async (files) => {
+      if (field.busy || !files.length) return;
+      const session = field.session;
+      const picked = files.slice(0, Math.max(0, MAX_PHOTOS - field.items.length - field.keep.length));
+      const failed = [];
+      setBusy(true);
+      for (let i = 0; i < picked.length; i++) {
+        note('사진을 준비하고 있습니다… ' + picked.length + '장 중 ' + (i + 1) + '장');
+        let item = null;
+        try { item = await preparePhoto(picked[i]); } catch (err) { failed.push(picked[i].name || '이름 없는 파일'); }
+        if (session !== field.session) return; // 그 사이 폼을 닫았거나 다른 기록으로 다시 열었다
+        if (item) { field.items.push(item); field.render(); }
+      }
+      setBusy(false);
+      const lines = [];
+      if (failed.length) lines.push(failed.join(', ') + ': 읽을 수 없는 형식이라 넣지 못했습니다. JPEG 나 PNG 사진으로 다시 골라 주세요.');
+      if (picked.length < files.length) lines.push('사진은 ' + MAX_PHOTOS + '장까지 넣을 수 있어 ' + (files.length - picked.length) + '장은 넣지 못했습니다.');
+      note(lines.join(' '));
+    };
+
+    /** 새 사진을 차례로 올린다. 이미 올린 것은 건너뛴다. onProgress(지금 올리는 순번, 올릴 장수) */
+    field.upload = async (onProgress) => {
+      const todo = field.items.filter((item) => item.blobs && !(item.done.full && item.done.thumb));
+      for (let i = 0; i < todo.length; i++) {
+        const item = todo[i];
+        onProgress(i + 1, todo.length);
+        for (const size of ['thumb', 'full']) {
+          if (item.done[size]) continue;
+          try {
+            await apiRequest('PUT', photoPath(item.id, size), item.blobs[size], undefined, undefined, { timeout: PHOTO_TIMEOUT_MS });
+          } catch (err) {
+            // 번호가 겹쳤다(그 번호에 다른 사진이 있다): 새 번호로 처음부터 다시 올린다.
+            // 겹친 번호의 사진은 남의 것일 수 있으므로 지우지 않는다(먼저 올린 작은 사진이 남았다면 "쓰이지 않는 사진 정리"가 치운다).
+            if (err.payload && err.payload.code === 'photo_exists') Object.assign(item, { id: newPhotoId(), done: { full: false, thumb: false } });
+            throw err;
+          }
+          item.done[size] = true;
+          keepPhoto(item.id, size, item.blobs[size], photoStore.epoch); // 방금 올린 사진은 다시 받지 않는다
+        }
+      }
+    };
+
+    /** 서버에 없다고 한 사진들: 새 사진(줄인 파일을 들고 있다)은 다시 올리게 하고, 저장돼 있던 사진은 뺀다. 뺀 수를 돌려준다. */
+    field.lost = (ids) => {
+      const before = field.items.length;
+      field.items = field.items.filter((item) => {
+        if (!ids.includes(item.id) || !item.blobs) return !ids.includes(item.id);
+        item.done = { full: false, thumb: false };
+        return true;
+      });
+      field.render();
+      return before - field.items.length;
+    };
+
+    /** 이 폼이 서버에서 알던 사진 번호들: 폼을 열 때 있던 것, 올린(올리다 만) 새 사진, 올린 뒤에 뺀 새 사진 */
+    field.touched = () => field.base.concat(field.gone, field.items.filter(uploaded).map((item) => item.id));
+
+    /** 기록에 적을 photos. 사진을 고칠 수 없는 폼이면 undefined(기록의 값을 그대로 둔다). 사진이 없던 기록에 빈 배열을 새로 만들지 않는다. */
+    field.value = (old) => {
+      if (!field.on) return undefined;
+      const list = field.items.map((item) => item.raw || { id: item.id, w: item.w, h: item.h }).concat(field.keep);
+      return list.length || (old && old.photos !== undefined) ? list : undefined;
+    };
+
+    node('-input').addEventListener('change', () => {
+      const files = Array.from(node('-input').files || []);
+      node('-input').value = ''; // 같은 파일을 다시 골라도 change 가 오게
+      field.add(files);
+    });
+    return field;
+  }
+
+  /**
+   * 폼이 닫히면 사진 칸을 치운다. close 이벤트는 닫은 뒤 한 박자 늦게 온다(화면이 가려져 있으면 더 늦다).
+   * 그 사이 폼을 다시 열었다면 늦게 온 이벤트가 새로 연 폼의 사진을 비우지 않게 한다 — 비운 채 저장하면 기록에서 사진이 빠진다.
+   */
+  function onFormClosed(dialogId, form) {
+    $(dialogId).addEventListener('close', () => { if (!$(dialogId).open) form.photos.close(); });
+  }
+
+  /** 폼이 만든 레코드에 사진 칸의 값을 얹는다. */
+  function withPhotos(field, old, record) {
+    const photos = field.value(old);
+    if (photos !== undefined) record.photos = photos;
+    return record;
+  }
+
+  /* ---------- 쓰이지 않게 된 사진 지우기 ---------- */
+
+  let sweeping = Promise.resolve(); // 지우기 요청은 차례로 보낸다
+
+  /** 충돌 창에서 본 "다른 기기의 내용"에 있던 사진들(그 기록의 것일 때만) */
+  function theirPhotoIds(id) {
+    return conflict.op && conflict.op.id === id && conflict.info ? photoIdsIn(conflict.info.theirs) : [];
+  }
+
+  /**
+   * 기록 저장(또는 삭제)이 끝난 뒤에 부른다: ids 가운데 이제 어느 기록에도 쓰이지 않는 사진을 서버에서 지운다.
+   * 지금 화면의 기록(방금 끝난 저장이 반영된 것)을 기준으로 고르고, 서버도 기록이 쓰는 사진은 거절한다(다른 기기가 그 사이 넣었을 때).
+   * 지우지 못해도 알리지 않는다 — 기록 저장은 이미 끝난 일이고, 남은 사진은 설정의 "쓰이지 않는 사진 정리"가 치운다.
+   */
+  function sweepPhotos(ids) {
+    const used = new Set([].concat(...state.raw.map(photoIdsIn)));
+    const gone = Array.from(new Set(ids)).filter((id) => !used.has(id));
+    if (!gone.length || !state.token || state.offline) return;
+    sweeping = sweeping.then(async () => {
+      for (const id of gone) {
+        if (!state.token) return;
+        try { await apiRequest('DELETE', photoPath(id)); dropPhotoCopy(id); } catch (err) { /* 남겨 둔다 */ }
+      }
+    });
+  }
+
+  /**
+   * 저장이 "기록에 넣은 사진이 서버에 없다"로 거절됐을 때(다른 기기가 그 사진을 지웠다): 그 사진들을 보낼 내용에서 뺀다.
+   * 뺐으면 그 수를 돌려주고 오류 문구를 다음에 할 일로 바꾼다. 다른 실패면 0 이고 아무것도 바꾸지 않는다.
+   * 이미 보낸 내용(unconfirmed 가 들고 있을 수 있다)은 고치지 않고 새 레코드로 바꿔 끼운다.
+   */
+  function dropLostPhotos(err, op) {
+    const lost = err.payload && err.payload.code === 'photo_missing' && Array.isArray(err.payload.missing) ? err.payload.missing : [];
+    if (!lost.length || !op.record || !Array.isArray(op.record.photos)) return 0;
+    const left = op.record.photos.filter((item) => !(item && lost.includes(item.id)));
+    const count = op.record.photos.length - left.length;
+    if (!count) return 0;
+    op.record = Object.assign({}, op.record, { photos: left });
+    err.message = '다른 기기에서 지운 사진 ' + count + '장은 되살릴 수 없어 뺐습니다. 한 번 더 눌러 주세요.';
+    return count;
   }
 
   /* ========== 집계 (레코드가 바뀔 때 한 번 계산해 지도와 패널이 같이 쓴다) ========== */
@@ -1918,6 +2500,7 @@
 
   function renderPanel() {
     const view = viewName();
+    if (photoStore.watcher) photoStore.watcher.disconnect(); // 보이는 화면을 새로 그리므로, 앞서 지켜보던 사진 틀은 놓아 준다
     Object.keys(VIEWS).forEach((name) => { $('view-' + name).hidden = name !== view; });
     VIEWS[view]();
   }
@@ -2141,6 +2724,7 @@
     btn.append(head, h('span', 'trip__meta', fmtPeriod(trip.startDate, trip.endDate, !visit) + (placeCount ? ' · 장소 ' + placeCount + '곳' : '')));
     const names = trip.regions.map(stopName).join(' · ');
     if (!visit && names !== tripTitle(trip)) btn.append(h('span', 'trip__meta', names)); // 제목을 비운 한 곳짜리 여행은 제목이 곧 지역 이름이다
+    addRowThumb(btn, trip, tripTitle(trip));
     btn.addEventListener('click', () => openTrip(trip));
     li.append(btn);
     return li;
@@ -2188,6 +2772,7 @@
     head.append(name, ratingNode(place.rating));
     btn.append(head, h('span', 'place__meta', [KIND_LABEL[place.kind], hide === 'city' ? '' : hide === 'region' ? place.city : stopName(place)].filter(Boolean).join(' · ')));
     if (trip) btn.append(h('span', 'place__meta', fmtPeriod(trip.startDate, trip.endDate, false)));
+    addRowThumb(btn, place, place.name);
     btn.addEventListener('click', () => openPlace(place));
     li.append(btn);
     return li;
@@ -2329,6 +2914,20 @@
     renderLike('trip-like', trip, '♥ 좋았던 여행');
     fillList('trip-regions', 'trip-region-count', trip.regions.map((stop) => linkRow(stopName(stop), ratingNode(stop.rating), '', () => selectRegion(stop.region, true, listedCity(stop)))), '');
     fillList('trip-places', 'trip-place-count', placesOf(trip).map((place) => placeRow(place, 'trip')), '이 여행에서 들른 식당·카페·숙소를 남겨 보세요.');
+    // 사진: 이 여행의 사진, 그리고 연결된 장소의 사진(장소 이름 아래에). 크게 보기에서는 이어서 넘겨 볼 수 있다.
+    const own = viewerItems(trip, tripTitle(trip));
+    const groups = placesOf(trip).filter((place) => place.photos.length).map((place) => viewerItems(place, place.name));
+    const all = own.concat(...groups);
+    renderPhotoStrip('trip', own, all);
+    $('trip-place-photos-box').hidden = !groups.length;
+    $('trip-place-photo-count').textContent = groups.length ? String(sum(groups, (items) => items.length)) : '';
+    $('trip-place-photos').replaceChildren(...groups.map((items) => {
+      const group = h('div', 'photo-group');
+      const strip = h('ul', 'photo-strip');
+      strip.append(...photoButtons(items, all));
+      group.append(h('p', 'photo-group__name', items[0].name), strip);
+      return group;
+    }));
     renderMemo('trip', trip.memo);
   }
 
@@ -2343,6 +2942,8 @@
     $('place-trip').replaceChildren(trip
       ? linkRow(tripTitle(trip), null, fmtPeriod(trip.startDate, trip.endDate, false), () => openTrip(trip))
       : h('li', 'empty', '연결된 여행이 없습니다.'));
+    const photos = viewerItems(place, place.name);
+    renderPhotoStrip('place', photos, photos);
     renderMemo('place', place.memo);
   }
 
@@ -2366,8 +2967,9 @@
     renderPanel();
     const record = Object.assign({}, target.raw, { liked: !target.liked, updatedAt: nowISO() });
     try {
+      const sweep = () => sweepPhotos(photoIdsIn(target.raw).concat(theirPhotoIds(target.id))); // 내 내용으로 덮으면서 빠진 사진
       await perform({ id: target.id, record: record, base: target.raw, version: state.serverVersion },
-        { done: () => {}, kept: () => toast(KEPT_TEXT) });
+        { done: sweep, kept: () => toast(KEPT_TEXT), failed: dropLostPhotos });
     } catch (err) {
       toast(err.message);
     } finally {
@@ -2508,6 +3110,7 @@
     formState.busy = busy;
     $(prefix + '-submit').disabled = $(prefix + '-cancel').disabled = busy;
     $(prefix + '-submit').textContent = busy ? '저장 중…' : '저장';
+    $(prefix + '-progress').textContent = '';
   }
 
   /* ---------- 다른 기기와 겹쳤을 때 묻기 ---------- */
@@ -2517,6 +3120,7 @@
   /**
    * 쓰기 한 건을 끝까지 처리한다. 끝나면 hooks.done(), 다른 기기가 같은 기록을 먼저 바꿨으면 어느 쪽을 남길지 묻고
    * 답에 따라 hooks.done()(내 내용으로 저장됨) 또는 hooks.kept()(다른 기기 내용을 둠)을 부른다. 실패는 던진다.
+   * hooks.failed(err, op) 가 있으면 "내 내용으로 저장"이 실패했을 때 부른다(서버에 없는 사진을 보낼 내용에서 빼는 데 쓴다).
    */
   async function perform(op, hooks) {
     const out = await runWrite(op);
@@ -2539,18 +3143,19 @@
     const memo = ['메모', r.memo.length > MEMO_PREVIEW ? r.memo.slice(0, MEMO_PREVIEW) + '…' : r.memo || '없음', r.memo];
     const score = (rating) => (rating === null ? '별점 없음' : fmtRating(rating) + '점');
     const liked = ['좋았어요', r.liked ? '표시함' : '표시 안 함'];
+    const photos = ['사진', r.photos.length ? r.photos.length + '장' : '없음', r.photos.map((photo) => photo.id).join(' ')]; // 장수가 같아도 사진이나 순서가 다르면 다른 것이다
     if (r.type === 'place') {
       const trip = tripOf(r);
       return [
         ['이름', r.name], ['유형', KIND_LABEL[r.kind]],
         ['여행', trip ? tripTitle(trip) + ' · ' + fmtPeriod(trip.startDate, trip.endDate, false) : '연결 안 함', trip ? trip.id : ''],
-        ['지역', stopName(r)], ['별점', score(r.rating)], liked, memo,
+        ['지역', stopName(r)], ['별점', score(r.rating)], liked, memo, photos,
       ];
     }
     return [
       ['제목', tripTitle(r)], ['기간', fmtPeriod(r.startDate, r.endDate, false)],
       ['지역', r.regions.map((stop) => stopName(stop) + ' ' + score(stop.rating)).join(', ')],
-      liked, memo,
+      liked, memo, photos,
     ];
   }
 
@@ -2600,6 +3205,7 @@
       $('dlg-conflict').close();
       hooks.done();
     } catch (err) {
+      if (hooks.failed) hooks.failed(err, conflict.op);
       $('cx-error').textContent = err.message;
       $('cx-error').hidden = false;
     } finally {
@@ -2617,7 +3223,8 @@
   /* ========== 여행 폼 ========== */
 
   // base·version 은 폼을 열 때의 원본과 문서 번호다. 폼이 열려 있는 동안 화면 데이터가 새로 받아져도 바뀌지 않는다.
-  const tripForm = { id: '', base: null, version: null, keep: [], rows: [], busy: false };
+  // photos 는 사진 칸(photoField). 고른 사진과 올린 상태를 들고 있어, 저장이 실패해도 폼이 열려 있는 동안 남는다.
+  const tripForm = { id: '', base: null, version: null, keep: [], rows: [], busy: false, photos: null };
 
   /** 새 여행(trip 없음)이나 수정 폼을 연다. preset 을 주면 그 지역(city 도 주면 그 도시까지)이 이미 담겨 있다. */
   function openTripForm(trip, preset, city) {
@@ -2644,6 +3251,7 @@
     if (trip) trip.regions.forEach((stop) => addTripRow(stop.region, stop));
     else if (preset) addTripRow(preset, city ? pickedStop(preset, city) : null);
     renderTripRows();
+    tripForm.photos.open(trip);
     setFormBusy('tf', tripForm, false);
     $('dlg-trip').showModal();
   }
@@ -2742,8 +3350,8 @@
     });
     const old = tripForm.base;
     const now = nowISO();
-    // 원본 위에 덮어써서, 앱이 모르는 필드(나중에 생길 사진 등)를 그대로 보존한다.
-    return Object.assign({}, old, {
+    // 원본 위에 덮어써서, 앱이 모르는 필드를 그대로 보존한다.
+    return withPhotos(tripForm.photos, old, Object.assign({}, old, {
       id: tripForm.id, type: 'trip',
       title: $('tf-title').value.trim(), // 비우면 빈 문자열로 두고, 보여 줄 때 자동 제목을 만든다
       startDate: start, endDate: end,
@@ -2754,29 +3362,49 @@
       })).concat(tripForm.keep),
       createdAt: (old && old.createdAt) || now,
       updatedAt: now,
-    });
+    }));
   }
 
-  /** 서버 저장이 성공한 뒤에만 폼을 닫는다. 실패하면 입력을 그대로 두고 폼 안에 이유를 보여 준다. */
+  /**
+   * 서버 저장이 성공한 뒤에만 폼을 닫는다. 실패하면 입력과 고른 사진을 그대로 두고 폼 안에 이유를 보여 준다.
+   * 사진이 있으면 순서는: 새 사진을 모두 올린다 → 기록을 저장한다 → 저장이 끝난 뒤에만 빠진 사진을 지운다.
+   * 올리다 실패해 다시 누르면 이미 올린 사진은 건너뛴다. 사진을 지우지 못해도 기록 저장은 성공이다.
+   */
   async function submitForm(event, prefix, dialogId, formState, read) {
     event.preventDefault();
     if (formState.busy) return;
     $(prefix + '-error').hidden = true;
+    const field = formState.photos;
     let record;
-    try { record = read(); } catch (err) { showFormError(prefix, err); return; }
+    try {
+      if (field.busy) throw new Error('사진을 준비하고 있습니다. 잠시 뒤 다시 눌러 주세요.');
+      record = read();
+    } catch (err) { showFormError(prefix, err); return; }
     const closeWith = (text) => () => {
+      // 저장(또는 다른 기기 내용 두기)이 끝난 지금의 기록을 기준으로, 이 폼이 알던 사진 가운데 쓰이지 않게 된 것을 지운다.
+      sweepPhotos(field.touched().concat(theirPhotoIds(record.id)));
+      field.reset(); // 닫힐 때 같은 사진을 한 번 더 지우려 하지 않게
       $(dialogId).close();
       if (record.id === state.tripId || record.id === state.placeId) { matchMode(); focusMap(); } // 보고 있는 기록의 지역이 바뀌었을 수 있다
       toast(text);
     };
     setFormBusy(prefix, formState, true);
     try {
-      await perform({ id: record.id, record: record, base: formState.base, version: formState.version },
-        { done: closeWith('저장했습니다.'), kept: closeWith(KEPT_TEXT) });
+      await field.upload((at, total) => { $(prefix + '-progress').textContent = '사진을 올리고 있습니다… ' + total + '장 중 ' + at + '장'; });
+      $(prefix + '-progress').textContent = '';
+      await perform({ id: record.id, record: record, base: formState.base, version: formState.version }, {
+        done: closeWith('저장했습니다.'), kept: closeWith(KEPT_TEXT),
+        failed: (err, op) => { if (dropLostPhotos(err, op)) field.lost(err.payload.missing); },
+      });
       // 새 여행을 저장했으면 그 여행을 열어, 다녀온 장소를 이어서 추가할 수 있게 한다.
       const added = formState.base ? null : state.agg.tripById.get(record.id);
       if (added) openTrip(added);
     } catch (err) {
+      if (err.payload && err.payload.code === 'photo_missing' && Array.isArray(err.payload.missing)) {
+        err.message = field.lost(err.payload.missing)
+          ? '다른 기기에서 지운 사진은 되살릴 수 없어 뺐습니다. 내용을 확인하고 저장을 한 번 더 눌러 주세요.'
+          : '올린 사진을 서버에서 찾지 못해 다시 올립니다. 저장을 한 번 더 눌러 주세요.';
+      }
       showFormError(prefix, err);
     } finally {
       setFormBusy(prefix, formState, false);
@@ -2793,7 +3421,7 @@
    */
   const placeForm = {
     id: '', base: null, version: null, trips: [], trip: null, tripTouched: false, stops: [], saved: null, stop: null, region: null,
-    stars: null, cityHelp: null, busy: false,
+    stars: null, cityHelp: null, busy: false, photos: null,
   };
 
   /**
@@ -2830,6 +3458,7 @@
     showSearchNote('pf', '');
     renderPlaceSearch();
     setPlaceTrip(place ? tripOf(place) : from.trip || (near.length === 1 ? near[0] : null));
+    placeForm.photos.open(place);
     setFormBusy('pf', placeForm, false);
     $('dlg-place').showModal();
   }
@@ -2921,7 +3550,7 @@
     const stop = placeStop();
     if (!name) throw new Error('장소 이름을 입력해 주세요.');
     if (!stop) throw new Error(placeForm.trip ? '지역을 골라 주세요.' : '지역을 이름으로 찾아 골라 주세요.');
-    return Object.assign({}, old, {
+    return withPhotos(placeForm.photos, old, Object.assign({}, old, {
       id: placeForm.id, type: 'place', tripId: placeTripId(),
       scope: stop.region.scope, regionKey: stop.region.key, city: stop.city, cityId: stop.cityId,
       name: name, kind: $('pf-kind').value, rating: placeForm.stars.get(),
@@ -2929,7 +3558,7 @@
       memo: $('pf-memo').value.trim(),
       createdAt: (old && old.createdAt) || now,
       updatedAt: now,
-    });
+    }));
   }
 
   /* ========== 삭제 확인 ========== */
@@ -2939,11 +3568,13 @@
   function openDeleteConfirm(record) {
     if (!ensureWritable()) return;
     Object.assign(confirmState, { record: record, version: state.serverVersion });
-    const linked = record.type === 'trip' ? placesOf(record).length : 0;
+    const linked = record.type === 'trip' ? placesOf(record) : [];
+    const photos = record.photos.length ? ' 이 ' + (record.type === 'trip' ? '여행' : '장소') + '의 사진 ' + record.photos.length + '장도 함께 지워집니다.' : '';
     $('cf-text').textContent = record.type === 'trip'
-      ? '여행 "' + tripTitle(record) + '"을(를) 삭제합니다. 되돌릴 수 없습니다.'
-        + (linked ? ' 연결된 장소 ' + linked + '곳은 지워지지 않고 장소 화면에 남습니다.' : '')
-      : '장소 "' + record.name + '"을(를) 삭제합니다. 되돌릴 수 없습니다.';
+      ? '여행 "' + tripTitle(record) + '"을(를) 삭제합니다. 되돌릴 수 없습니다.' + photos
+        + (linked.length ? ' 연결된 장소 ' + linked.length + '곳은 지워지지 않고 장소 화면에 남습니다.' : '')
+        + (linked.some((place) => place.photos.length) ? ' 장소의 사진도 그대로 남습니다.' : '')
+      : '장소 "' + record.name + '"을(를) 삭제합니다. 되돌릴 수 없습니다.' + photos;
     $('cf-error').hidden = true;
     setConfirmBusy(false);
     $('dlg-confirm').showModal();
@@ -2958,11 +3589,13 @@
   async function confirmDelete() {
     if (confirmState.busy) return;
     const record = confirmState.record;
+    // 기록 삭제가 성공한 뒤에만 그 기록의 사진을 지운다(다른 기기가 그 사이 넣은 사진 포함). 기록을 남겼으면 남은 기록이 쓰는 사진은 건드리지 않는다.
+    const sweep = () => sweepPhotos(photoIdsIn(record.raw).concat(theirPhotoIds(record.id)));
     setConfirmBusy(true);
     try {
       await perform({ id: record.id, remove: true, base: record.raw, version: confirmState.version }, {
-        done: () => { $('dlg-confirm').close(); toast('삭제했습니다.'); }, // 보고 있던 상세는 renderAll 이 이미 닫았다
-        kept: () => { $('dlg-confirm').close(); toast(KEPT_TEXT); },
+        done: () => { sweep(); $('dlg-confirm').close(); toast('삭제했습니다.'); }, // 보고 있던 상세는 renderAll 이 이미 닫았다
+        kept: () => { sweep(); $('dlg-confirm').close(); toast(KEPT_TEXT); },
       });
     } catch (err) {
       $('cf-error').textContent = err.message;
@@ -3008,8 +3641,9 @@
   }
 
   /**
-   * 이 기기에서 암호와 기록을 치우고 암호 화면으로 간다: 저장된 암호, 받아 둔 사본, 화면의 기록(목록·통계·지도 색).
-   * 열려 있는 폼은 닫지 않는다(적던 내용을 지킨다). 암호 화면이 그 위를 덮고, 암호를 다시 넣으면 폼으로 돌아온다.
+   * 이 기기에서 암호와 기록을 치우고 암호 화면으로 간다: 저장된 암호, 받아 둔 사본, 화면의 기록(목록·통계·지도 색),
+   * 보관한 사진과 화면에 떠 있는 사진.
+   * 열려 있는 폼은 닫지 않는다(적던 내용과 새로 고른 사진을 지킨다). 암호 화면이 그 위를 덮고, 암호를 다시 넣으면 폼으로 돌아온다.
    */
   function lock(note) {
     lsRemove(LS.token);
@@ -3020,9 +3654,11 @@
     state.serverVersion = null;
     state.lastSync = 0;
     state.offline = false;
+    state.photosOn = false;
     hideBanner();
     applyRaw([]);
     state.loaded = false;
+    forgetPhotos();
     if (map) clearScreens();
     openGate(note);
   }
@@ -3030,10 +3666,11 @@
   // 기록의 글자가 남아 있을 수 있는 자리: 상세 화면들, 그리고 닫혀 있는 대화상자(마지막으로 열었을 때의 내용)
   const DETAIL_IDS = ['sido-title', 'sido-summary', 'sido-list', 'region-name', 'region-summary',
     'region-picked-name', 'region-picked-meta', 'region-picked-clear', 'region-trips-title', 'region-places-title', 'btn-add-region-trip', 'btn-add-place', 'region-cities', 'region-trips', 'place-list',
-    'trip-title', 'trip-period', 'trip-regions', 'trip-places', 'trip-memo', 'place-name', 'place-summary', 'place-region', 'place-trip', 'place-memo', 'hover-pill'];
+    'trip-title', 'trip-period', 'trip-regions', 'trip-places', 'trip-memo', 'place-name', 'place-summary', 'place-region', 'place-trip', 'place-memo', 'hover-pill',
+    'trip-photos', 'trip-place-photos', 'place-photos'];
   const DIALOG_IDS = {
-    'dlg-trip': ['tf-title', 'tf-memo', 'tf-regions', 'tf-start', 'tf-end'],
-    'dlg-place': ['pf-name', 'pf-memo', 'pf-city', 'pf-region', 'pf-trip', 'pf-stop'],
+    'dlg-trip': ['tf-title', 'tf-memo', 'tf-regions', 'tf-start', 'tf-end', 'tf-photos', 'tf-photo-note'],
+    'dlg-place': ['pf-name', 'pf-memo', 'pf-city', 'pf-region', 'pf-trip', 'pf-stop', 'pf-photos', 'pf-photo-note'],
     'dlg-confirm': ['cf-text'],
     'dlg-conflict': ['cx-text', 'cx-theirs', 'cx-diff'],
   };
@@ -3084,7 +3721,9 @@
     if (!map) return; // 지도가 준비되기 전이다. 준비되면 init 이 기록을 받는다
     state.offline = false;
     hideBanner();
+    state.photosOn = doc.photosEnabled === true;
     adoptDocument(doc);
+    [tripForm, placeForm].forEach((form) => form.photos.render()); // 열려 있던 폼의 저장된 사진을 다시 받아 보여 준다
   }
 
   /** 다른 탭에서 암호를 지우거나 바꿨으면(또는 서버 주소가 바뀌었으면) 이 탭도 따라간다. */
@@ -3106,7 +3745,48 @@
     $('st-pass-status').textContent = state.tokenKept
       ? '이 기기에 가족 암호가 저장되어 있습니다.'
       : '이 브라우저에는 암호를 저장할 수 없어, 창을 닫으면 다시 입력해야 합니다.';
+    $('st-photo-field').hidden = !state.photosOn;
+    $('st-photo-clean').hidden = true;
+    if (state.photosOn && state.offline) $('st-photo-status').textContent = '서버에 연결되지 않아 지금은 확인할 수 없습니다.';
+    else if (state.photosOn) { $('st-photo-status').textContent = '확인하고 있습니다…'; askPhotoServer('GET', '/api/photos', null); }
     if (!$('dlg-settings').open) $('dlg-settings').showModal();
+  }
+
+  const photoAdmin = { busy: false };
+
+  /** 설정의 사진 저장 공간: 쓰는 용량과, 정리할 수 있는(올린 지 오래됐고 어느 기록에도 쓰이지 않는) 사진을 알려 준다. */
+  function showPhotoUsage(info, head) {
+    const unused = info.unused || { photos: 0, bytes: 0, olderThanDays: 7 };
+    $('st-photo-status').textContent = (head ? head + ' ' : '')
+      + '사진 ' + info.photos + '장, ' + fmtBytes(info.bytes) + '를 쓰고 있습니다(한도 ' + fmtBytes(info.limitBytes) + '). '
+      + (unused.photos
+        ? '올린 지 ' + unused.olderThanDays + '일이 넘었고 어느 기록에도 쓰이지 않는 사진이 ' + unused.photos + '장(' + fmtBytes(unused.bytes) + ') 있습니다.'
+        : '정리할 사진이 없습니다.');
+    $('st-photo-clean').hidden = !unused.photos;
+  }
+
+  /** 용량을 묻거나(GET) 쓰이지 않는 사진을 정리한다(POST). head 는 결과 앞에 붙일 말을 만든다. */
+  async function askPhotoServer(method, path, head) {
+    if (photoAdmin.busy) return;
+    photoAdmin.busy = true;
+    $('st-photo-clean').disabled = true;
+    try {
+      const info = await apiRequest(method, path);
+      showPhotoUsage(info, head ? head(info) : '');
+    } catch (err) {
+      $('st-photo-status').textContent = err.message;
+    } finally {
+      photoAdmin.busy = false;
+      $('st-photo-clean').disabled = false;
+    }
+  }
+
+  /** "쓰이지 않는 사진 정리": 사용자가 눌렀을 때만 지운다. 어느 사진을 지울지는 서버가 고르고, 쓰이는 사진은 서버가 지우지 않는다. */
+  function tidyPhotos() {
+    if (state.offline) return Promise.resolve();
+    return askPhotoServer('POST', '/api/photos/cleanup', (info) => (info.deleted && info.deleted.photos
+      ? '쓰이지 않는 사진 ' + info.deleted.photos + '장(' + fmtBytes(info.deleted.bytes) + ')을 지웠습니다.'
+      : '지운 사진이 없습니다.'));
   }
 
   /** "이 기기에서 암호 지우기": 암호와 받아 둔 사본을 지우고 암호 화면으로 간다. 서버의 암호와 기록은 그대로다. */
@@ -3121,7 +3801,7 @@
     sync({ announce: true });
   }
 
-  /** 백업용: 서버에서 받은 레코드 원본 전체를 파일로 내려받는다. */
+  /** 백업용: 서버에서 받은 레코드 원본 전체를 파일로 내려받는다. 사진 파일은 들어가지 않는다(기록에 적힌 사진 번호만). */
   function exportJson() {
     const doc = { exportedAt: nowISO(), places: state.raw };
     const url = URL.createObjectURL(new Blob([JSON.stringify(doc, null, 2)], { type: 'application/json' }));
@@ -3184,6 +3864,7 @@
     onClick('tf-cancel', () => $('dlg-trip').close());
     onClick('tf-error-token', rePass);
     keepWhileBusy('dlg-trip', tripForm);
+    onFormClosed('dlg-trip', tripForm);
 
     $('place-form').addEventListener('submit', (event) => submitForm(event, 'pf', 'dlg-place', placeForm, readPlaceForm));
     $('pf-trip').addEventListener('change', () => {
@@ -3196,6 +3877,28 @@
     onClick('pf-cancel', () => $('dlg-place').close());
     onClick('pf-error-token', rePass);
     keepWhileBusy('dlg-place', placeForm);
+    onFormClosed('dlg-place', placeForm);
+
+    // 사진 크게 보기: 이전·다음 버튼, 화살표 키, 손가락으로 옆으로 밀기. Esc 와 닫기 버튼으로 닫는다.
+    onClick('pv-prev', () => stepViewer(-1));
+    onClick('pv-next', () => stepViewer(1));
+    onClick('pv-close', closeViewer);
+    $('dlg-photo').addEventListener('close', closeViewer);
+    $('dlg-photo').addEventListener('keydown', (event) => {
+      if (event.key === 'ArrowLeft') stepViewer(-1);
+      else if (event.key === 'ArrowRight') stepViewer(1);
+    });
+    $('pv-stage').addEventListener('touchstart', (event) => {
+      const finger = event.touches && event.touches.length === 1 ? event.touches[0] : null;
+      viewer.touch = finger ? { x: finger.clientX, y: finger.clientY } : null;
+    }, { passive: true });
+    $('pv-stage').addEventListener('touchend', (event) => {
+      const from = viewer.touch, finger = event.changedTouches && event.changedTouches[0];
+      viewer.touch = null;
+      if (!from || !finger) return;
+      const dx = finger.clientX - from.x, dy = finger.clientY - from.y;
+      if (Math.abs(dx) >= SWIPE_PX && Math.abs(dx) > Math.abs(dy) * 1.5) stepViewer(dx < 0 ? 1 : -1);
+    });
 
     onClick('cf-ok', confirmDelete);
     onClick('cf-cancel', () => $('dlg-confirm').close());
@@ -3213,6 +3916,7 @@
     onClick('st-pass-clear', forgetPass);
     onClick('btn-refresh', refreshNow);
     onClick('st-export', exportJson);
+    onClick('st-photo-clean', tidyPhotos);
     onClick('st-close', () => $('dlg-settings').close());
 
     // 기기를 돌리면(세로↔가로) 배치가 자리 잡은 뒤 지도 크기를 다시 잰다. 다시 맞추는 일은 지도의 resize 가 한다.
@@ -3256,6 +3960,8 @@
     $('pf-stars').append(placeForm.stars.node);
     placeForm.cityHelp = cityHelper($('pf-city'), placeStop, () => {});
     $('pf-city-help').append(placeForm.cityHelp.node);
+    tripForm.photos = photoField('tf');
+    placeForm.photos = photoField('pf');
     buildLegend();
   }
 
@@ -3277,6 +3983,7 @@
     state.tokenKept = !!state.token;
     // 암호가 없는 기기에는 아무것도 남기지 않는다(공개로 쓰던 때에 받아 둔 사본, 다른 서버 주소의 암호 포함).
     if (!state.token) { lsRemove(LS.token); lsRemove(LS.cache); }
+    if (!state.token) dropPhotoCopies();
     state.agg = computeAgg([]);
     buildStaticParts();
     bindEvents();

@@ -10,6 +10,14 @@ binding = "DB"
 database_name = "travel-log"
 database_id = "2ebe7258-f98b-42d4-b16d-d37a34ef2c83"
 
+# R2 바인딩(사진 저장, 7단계). Worker 코드에서는 env.PHOTOS 로 접근한다.
+# 버킷은 `npx wrangler@latest r2 bucket create travel-log-photos` 로 만든다(먼저 대시보드에서 R2 구독 신청이 필요하다).
+# 버킷의 공개 접근(r2.dev 공개 주소, 공개 사용자 도메인)은 켜지 않는다 — 켜면 암호 없이 사진이 열린다. 사진은 이 Worker 를 거쳐서만 나간다.
+# 이 블록을 지우면 사진 경로만 503 이 되고 나머지 기능은 그대로 동작한다.
+[[r2_buckets]]
+binding = "PHOTOS"
+bucket_name = "travel-log-photos"
+
 [vars]
 # CORS 허용 origin (쉼표 구분, 정확히 일치하는 것만 허용). 경로나 끝 슬래시를 붙이지 않는다.
 ALLOWED_ORIGINS = "https://hataejun.github.io,http://localhost:4178"

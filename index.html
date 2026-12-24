@@ -3,8 +3,9 @@
 <head>
 <meta charset="utf-8">
 <!-- 스크립트와 연결 대상을 필요한 곳으로만 묶는다: 이 사이트, unpkg 의 Leaflet 1.9.4, 저장 서버, 로컬 개발용 저장 서버.
-     Leaflet 이 요소에 직접 스타일을 넣으므로 style-src 에는 'unsafe-inline' 을 둔다. 저장 서버 주소를 바꾸면 connect-src 도 함께 고친다. -->
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' https://unpkg.com/leaflet@1.9.4/dist/; style-src 'self' 'unsafe-inline' https://unpkg.com/leaflet@1.9.4/dist/; img-src 'self' data: https://unpkg.com/leaflet@1.9.4/dist/; connect-src 'self' https://travel-log-api.ddoddo.workers.dev http://localhost:8787; base-uri 'none'; form-action 'none'">
+     Leaflet 이 요소에 직접 스타일을 넣으므로 style-src 에는 'unsafe-inline' 을 둔다. 저장 서버 주소를 바꾸면 connect-src 도 함께 고친다.
+     사진은 암호를 실어 fetch 로 받은 뒤 이 페이지가 만든 주소(blob:)로 보여 주므로 img-src 에 blob: 만 더했다(저장 서버를 img-src 에 넣지 않는다). -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' https://unpkg.com/leaflet@1.9.4/dist/; style-src 'self' 'unsafe-inline' https://unpkg.com/leaflet@1.9.4/dist/; img-src 'self' data: blob: https://unpkg.com/leaflet@1.9.4/dist/; connect-src 'self' https://travel-log-api.ddoddo.workers.dev http://localhost:8787; base-uri 'none'; form-action 'none'">
 <!-- 가족만 보는 앱: 검색 엔진에 잡히지 않게 하고, 밖으로 나가는 요청에 이 주소를 알리지 않는다 -->
 <meta name="robots" content="noindex, nofollow, noarchive">
 <meta name="referrer" content="no-referrer">
@@ -158,6 +159,17 @@
       </div>
       <ul id="trip-places" class="place-list"></ul>
 
+      <div id="trip-photos-box" hidden>
+        <div class="section-head"><h3 class="section-title">사진 <span id="trip-photo-count" class="count"></span></h3></div>
+        <ul id="trip-photos" class="photo-strip"></ul>
+      </div>
+
+      <!-- 이 여행에 연결된 장소들의 사진. 장소 이름 아래에 그 장소의 사진을 둔다 -->
+      <div id="trip-place-photos-box" hidden>
+        <div class="section-head"><h3 class="section-title">장소 사진 <span id="trip-place-photo-count" class="count"></span></h3></div>
+        <div id="trip-place-photos"></div>
+      </div>
+
       <div id="trip-memo-box" hidden>
         <div class="section-head"><h3 class="section-title">메모</h3></div>
         <p id="trip-memo" class="memo"></p>
@@ -207,6 +219,11 @@
       <div class="section-head"><h3 class="section-title">여행</h3></div>
       <ul id="place-trip" class="region-list"></ul>
 
+      <div id="place-photos-box" hidden>
+        <div class="section-head"><h3 class="section-title">사진 <span id="place-photo-count" class="count"></span></h3></div>
+        <ul id="place-photos" class="photo-strip"></ul>
+      </div>
+
       <div id="place-memo-box" hidden>
         <div class="section-head"><h3 class="section-title">메모</h3></div>
         <p id="place-memo" class="memo"></p>
@@ -253,6 +270,17 @@
       </label>
     </div>
 
+    <!-- 사진: 서버가 사진을 쓸 수 있다고 알려 준 때만 보인다 -->
+    <div class="field" id="tf-photo-field" hidden>
+      <span class="field__label" id="tf-photo-label">사진 (선택) <span id="tf-photo-count" class="count"></span></span>
+      <ul id="tf-photos" class="photo-edit" aria-labelledby="tf-photo-label"></ul>
+      <!-- accept="image/*": 폰에서 촬영과 사진첩을 모두 고를 수 있고, 아이폰은 HEIC 사진을 JPEG 로 바꿔서 넘겨 준다 -->
+      <input type="file" id="tf-photo-input" class="visually-hidden" accept="image/*" multiple>
+      <label class="btn file-pick" for="tf-photo-input">+ 사진 넣기</label>
+      <span id="tf-photo-note" class="field__note photo-note" role="status" aria-live="polite" hidden></span>
+      <span class="field__note">10장까지 넣을 수 있습니다. 맨 앞 사진이 목록에 보이는 대표 사진입니다. 사진은 줄여서 올리고 촬영 위치는 지워집니다. 원본은 사진 앱에 그대로 두세요.</span>
+    </div>
+
     <div class="field">
       <label class="field__label" for="tf-memo">메모 (선택)</label>
       <textarea id="tf-memo" class="input" rows="3" maxlength="1000"></textarea>
@@ -264,6 +292,7 @@
     </div>
 
     <div class="modal__actions modal__actions--sticky">
+      <span id="tf-progress" class="modal__progress" role="status" aria-live="polite"></span>
       <button type="button" id="tf-cancel" class="btn">취소</button>
       <button type="submit" id="tf-submit" class="btn btn--primary">저장</button>
     </div>
@@ -324,6 +353,17 @@
       </label>
     </div>
 
+    <!-- 사진: 서버가 사진을 쓸 수 있다고 알려 준 때만 보인다 -->
+    <div class="field" id="pf-photo-field" hidden>
+      <span class="field__label" id="pf-photo-label">사진 (선택) <span id="pf-photo-count" class="count"></span></span>
+      <ul id="pf-photos" class="photo-edit" aria-labelledby="pf-photo-label"></ul>
+      <!-- accept="image/*": 폰에서 촬영과 사진첩을 모두 고를 수 있고, 아이폰은 HEIC 사진을 JPEG 로 바꿔서 넘겨 준다 -->
+      <input type="file" id="pf-photo-input" class="visually-hidden" accept="image/*" multiple>
+      <label class="btn file-pick" for="pf-photo-input">+ 사진 넣기</label>
+      <span id="pf-photo-note" class="field__note photo-note" role="status" aria-live="polite" hidden></span>
+      <span class="field__note">10장까지 넣을 수 있습니다. 맨 앞 사진이 목록에 보이는 대표 사진입니다. 사진은 줄여서 올리고 촬영 위치는 지워집니다. 원본은 사진 앱에 그대로 두세요.</span>
+    </div>
+
     <div class="field">
       <label class="field__label" for="pf-memo">메모 (선택)</label>
       <textarea id="pf-memo" class="input" rows="3" maxlength="1000"></textarea>
@@ -335,6 +375,7 @@
     </div>
 
     <div class="modal__actions modal__actions--sticky">
+      <span id="pf-progress" class="modal__progress" role="status" aria-live="polite"></span>
       <button type="button" id="pf-cancel" class="btn">취소</button>
       <button type="submit" id="pf-submit" class="btn btn--primary">저장</button>
     </div>
@@ -392,12 +433,33 @@
     <div class="field">
       <span class="field__label">백업</span>
       <button type="button" id="st-export" class="btn">백업 파일 받기</button>
-      <span class="field__note">지금 화면의 기록 전체를 파일로 내려받습니다.</span>
+      <span class="field__note">지금 화면의 기록 전체를 파일로 내려받습니다. 사진은 백업 파일에 들어가지 않습니다(사진 번호만 적힙니다). 원본 사진은 사진 앱에 따로 보관해 주세요.</span>
+    </div>
+
+    <!-- 사진 저장 공간: 서버가 사진을 쓸 수 있다고 알려 준 때만 보인다 -->
+    <div class="field" id="st-photo-field" hidden>
+      <span class="field__label">사진 저장 공간</span>
+      <p id="st-photo-status" class="pass-status" role="status" aria-live="polite"></p>
+      <button type="button" id="st-photo-clean" class="btn" hidden>쓰이지 않는 사진 정리</button>
+      <span class="field__note">올린 뒤 기록 저장에 실패했거나 기록에서 뺀 사진이 서버에 남아 있을 수 있습니다. 올린 지 7일이 넘었고 어느 기록에도 쓰이지 않는 사진만 지웁니다. 기록에 들어 있는 사진은 지워지지 않습니다.</span>
     </div>
 
     <div class="modal__actions">
       <button type="button" id="st-close" class="btn">닫기</button>
     </div>
+  </div>
+</dialog>
+
+<!-- 사진 크게 보기 -->
+<dialog id="dlg-photo" class="viewer" aria-labelledby="pv-caption">
+  <div class="viewer__bar">
+    <p id="pv-caption" class="viewer__caption" aria-live="polite"></p>
+    <button type="button" id="pv-close" class="btn">닫기</button>
+  </div>
+  <div id="pv-stage" class="viewer__stage"></div>
+  <div class="viewer__nav">
+    <button type="button" id="pv-prev" class="btn" aria-label="이전 사진">← 이전</button>
+    <button type="button" id="pv-next" class="btn" aria-label="다음 사진">다음 →</button>
   </div>
 </dialog>
 
