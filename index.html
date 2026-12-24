@@ -16,6 +16,7 @@
   <nav class="seg topbar__tabs" aria-label="화면 고르기">
     <button type="button" class="seg__btn is-active" data-tab="map" aria-pressed="true">지도</button>
     <button type="button" class="seg__btn" data-tab="trips" aria-pressed="false">여행</button>
+    <button type="button" class="seg__btn" data-tab="places" aria-pressed="false">장소</button>
   </nav>
   <button type="button" id="btn-new-trip" class="btn btn--primary topbar__new">+ 여행 기록</button>
   <button type="button" id="btn-settings" class="btn topbar__settings">설정</button>
@@ -79,7 +80,7 @@
 
     <!-- 지도 탭: 지역 상세 -->
     <div id="view-region" class="view-detail" hidden>
-      <button type="button" id="region-back" class="btn btn--quiet">← 전체 목록</button>
+      <button type="button" id="region-back" class="btn btn--quiet back-btn"></button>
       <h2 id="region-name" class="detail__name"></h2>
       <p id="region-summary" class="detail__summary"></p>
 
@@ -93,7 +94,7 @@
         <h3 class="section-title">장소 <span id="place-count" class="count"></span></h3>
         <button type="button" id="btn-add-place" class="btn">+ 장소</button>
       </div>
-      <ul id="place-list" class="record-list"></ul>
+      <ul id="place-list" class="place-list"></ul>
     </div>
 
     <!-- 여행 탭: 여행 목록 -->
@@ -111,10 +112,10 @@
 
     <!-- 여행 상세 -->
     <div id="view-trip" class="view-detail" hidden>
-      <button type="button" id="trip-back" class="btn btn--quiet"></button>
+      <button type="button" id="trip-back" class="btn btn--quiet back-btn"></button>
       <h2 id="trip-title" class="detail__name"></h2>
       <p id="trip-period" class="detail__summary"></p>
-      <div class="trip-actions">
+      <div class="detail__actions">
         <button type="button" id="trip-like" class="btn like-btn" aria-pressed="false"></button>
         <button type="button" id="trip-edit" class="btn">수정</button>
         <button type="button" id="trip-delete" class="btn btn--danger">삭제</button>
@@ -125,9 +126,64 @@
       </div>
       <ul id="trip-regions" class="region-list"></ul>
 
+      <div class="section-head">
+        <h3 class="section-title">장소 <span id="trip-place-count" class="count"></span></h3>
+        <button type="button" id="btn-add-trip-place" class="btn">+ 장소</button>
+      </div>
+      <ul id="trip-places" class="place-list"></ul>
+
       <div id="trip-memo-box" hidden>
         <div class="section-head"><h3 class="section-title">메모</h3></div>
         <p id="trip-memo" class="memo"></p>
+      </div>
+    </div>
+
+    <!-- 장소 탭: 장소 목록 -->
+    <div id="view-places" hidden>
+      <div class="section-head section-head--first">
+        <h2 class="section-title">장소 <span id="places-count" class="count"></span></h2>
+        <button type="button" id="btn-new-place" class="btn">+ 장소</button>
+      </div>
+      <div class="seg place-picks" role="group" aria-label="장소 모아보기">
+        <button type="button" class="seg__btn is-active" data-pick="all" aria-pressed="true">전체</button>
+        <button type="button" class="seg__btn" data-pick="liked" aria-pressed="false">좋았던 곳</button>
+        <button type="button" class="seg__btn" data-pick="tasty" aria-pressed="false">맛집</button>
+      </div>
+      <input type="search" id="places-search" class="input" aria-label="장소 이름과 메모 검색" placeholder="이름이나 메모로 찾기"
+             autocomplete="off" autocorrect="off" spellcheck="false" enterkeyhint="search">
+      <div class="place-filters">
+        <select id="places-kind" class="input" aria-label="유형 거르기"><option value="">전체 유형</option></select>
+        <select id="places-region" class="input" aria-label="지역 거르기"></select>
+        <select id="places-sort" class="input" aria-label="정렬">
+          <option value="recent">최근순</option>
+          <option value="rating">별점순</option>
+        </select>
+      </div>
+      <ul id="places-list" class="place-list"></ul>
+      <p id="places-empty" class="empty" hidden></p>
+      <button type="button" id="places-clear" class="btn" hidden>조건 지우기</button>
+    </div>
+
+    <!-- 장소 상세 -->
+    <div id="view-place" class="view-detail" hidden>
+      <button type="button" id="place-back" class="btn btn--quiet back-btn"></button>
+      <h2 id="place-name" class="detail__name"></h2>
+      <p id="place-summary" class="detail__summary"></p>
+      <div class="detail__actions">
+        <button type="button" id="place-like" class="btn like-btn" aria-pressed="false"></button>
+        <button type="button" id="place-edit" class="btn">수정</button>
+        <button type="button" id="place-delete" class="btn btn--danger">삭제</button>
+      </div>
+
+      <div class="section-head"><h3 class="section-title">지역</h3></div>
+      <ul id="place-region" class="region-list"></ul>
+
+      <div class="section-head"><h3 class="section-title">여행</h3></div>
+      <ul id="place-trip" class="region-list"></ul>
+
+      <div id="place-memo-box" hidden>
+        <div class="section-head"><h3 class="section-title">메모</h3></div>
+        <p id="place-memo" class="memo"></p>
       </div>
     </div>
 
@@ -190,9 +246,8 @@
 
 <!-- 장소 폼 -->
 <dialog id="dlg-place" class="modal" aria-labelledby="pf-heading">
-  <form id="place-form" class="modal__body" novalidate>
+  <form id="place-form" class="modal__body modal__body--sticky" novalidate>
     <h2 id="pf-heading" class="modal__title"></h2>
-    <p id="pf-region" class="modal__sub"></p>
 
     <div class="field">
       <label class="field__label" for="pf-name">이름</label>
@@ -205,9 +260,22 @@
     </div>
 
     <div class="field">
-      <span class="field__label">별점</span>
-      <div id="pf-stars"></div>
-      <span class="field__note">같은 별을 한 번 더 누르면 반 개가 됩니다.</span>
+      <label class="field__label" for="pf-trip">여행 (선택)</label>
+      <select id="pf-trip" class="input"></select>
+    </div>
+
+    <!-- 지역: 여행을 골랐으면 그 여행의 지역 중에서, 아니면 이름으로 검색해서 고른다 -->
+    <div class="field" id="pf-stop-field" hidden>
+      <label class="field__label" for="pf-stop">지역</label>
+      <select id="pf-stop" class="input"></select>
+    </div>
+    <div class="field" id="pf-search-field">
+      <label class="field__label" for="pf-search">지역</label>
+      <p id="pf-region" class="picked" aria-live="polite" hidden></p>
+      <input type="search" id="pf-search" class="input" placeholder="지역 이름으로 찾아 고르기 (예: 속초, 일본)"
+             autocomplete="off" autocorrect="off" spellcheck="false" enterkeyhint="search">
+      <ul id="pf-results" class="search__results" hidden></ul>
+      <span id="pf-search-note" class="field__note" aria-live="polite" hidden></span>
     </div>
 
     <div class="field" id="pf-city-field">
@@ -217,7 +285,20 @@
     </div>
 
     <div class="field">
-      <label class="field__label" for="pf-memo">메모</label>
+      <span class="field__label">별점 (선택)</span>
+      <div id="pf-stars"></div>
+      <span class="field__note">같은 별을 한 번 더 누르면 반 개가 됩니다.</span>
+    </div>
+
+    <div class="field">
+      <label class="check" for="pf-liked">
+        <input type="checkbox" id="pf-liked">
+        <span>좋았어요 <span class="check__note">식당과 카페는 맛집으로도 모입니다</span></span>
+      </label>
+    </div>
+
+    <div class="field">
+      <label class="field__label" for="pf-memo">메모 (선택)</label>
       <textarea id="pf-memo" class="input" rows="3" maxlength="1000"></textarea>
     </div>
 
@@ -226,7 +307,7 @@
       <button type="button" id="pf-error-token" class="btn btn--small" hidden>토큰 다시 입력</button>
     </div>
 
-    <div class="modal__actions">
+    <div class="modal__actions modal__actions--sticky">
       <button type="button" id="pf-cancel" class="btn">취소</button>
       <button type="submit" id="pf-submit" class="btn btn--primary">저장</button>
     </div>

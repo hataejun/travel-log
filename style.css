@@ -1,6 +1,6 @@
 /* ==========================================================================
    도윤이 가족 여행 기록 — style.css
-   넓은 화면(≥ 900px)은 왼쪽 지도 + 오른쪽 패널. 좁은 화면은 지도 탭이 지도 + 아래 시트, 여행 탭은 목록만.
+   넓은 화면(≥ 900px)은 왼쪽 지도 + 오른쪽 패널. 좁은 화면은 지도 탭이 지도 + 아래 시트, 여행 탭과 장소 탭은 목록만.
    ========================================================================== */
 
 :root {
@@ -117,7 +117,10 @@ input[type="date"].input { -webkit-appearance: none; appearance: none; min-width
   }
 }
 
-/* 누름 단추 묶음: 탭(지도 · 여행), 지도 종류(국내 · 세계), 여행 거르기 */
+/* 아주 좁은 폰: 탭 세 개와 + 여행 기록이 한 줄에 들어가게 탭 폭을 줄인다 */
+@media (max-width: 359px) { .topbar__tabs .seg__btn { min-width: 46px; padding: 6px 8px; } }
+
+/* 누름 단추 묶음: 탭(지도 · 여행 · 장소), 지도 종류(국내 · 세계), 여행과 장소 거르기 */
 .seg {
   display: inline-flex; padding: 3px; gap: 2px;
   background: var(--surface); border: 1px solid var(--line-strong); border-radius: 12px;
@@ -151,7 +154,7 @@ input[type="date"].input { -webkit-appearance: none; appearance: none; min-width
   z-index: 1;
 }
 
-/* 좁은 화면: 지역이나 여행을 고르면 상세가 아래에서 올라온다 */
+/* 좁은 화면: 지역·여행·장소를 고르면 상세가 아래에서 올라온다 */
 .view-detail { animation: sheet-up .22s ease-out; }
 @keyframes sheet-up { from { transform: translateY(18px); opacity: 0; } to { transform: none; opacity: 1; } }
 
@@ -165,10 +168,10 @@ input[type="date"].input { -webkit-appearance: none; appearance: none; min-width
   .view-detail { animation: none; }
 }
 
-/* 좁은 화면의 여행 탭: 지도 없이 목록이 화면을 다 쓴다 */
+/* 좁은 화면의 여행 탭과 장소 탭: 지도 없이 목록이 화면을 다 쓴다 */
 @media (max-width: 899px) {
-  .layout[data-screen="trips"] .map-wrap { display: none; }
-  .layout[data-screen="trips"] .panel { border-radius: 0; box-shadow: none; }
+  .layout:not([data-screen="map"]) .map-wrap { display: none; }
+  .layout:not([data-screen="map"]) .panel { border-radius: 0; box-shadow: none; }
 }
 
 /* 폰: 지도를 조금 낮춰 목록이 먼저 보이게 한다 */
@@ -289,7 +292,7 @@ input[type="date"].input { -webkit-appearance: none; appearance: none; min-width
 .count { margin-left: 2px; font-size: 14px; font-weight: 600; color: var(--ink-faint); }
 
 .empty { padding: 18px 4px; font-size: 14px; color: var(--ink-faint); }
-.record-list .empty { padding: 12px 2px 4px; }
+.place-list .empty, .region-list .empty { padding: 12px 2px 4px; }
 
 .region-list { margin-top: 8px; }
 .region { border-bottom: 1px solid var(--line); }
@@ -308,26 +311,28 @@ input[type="date"].input { -webkit-appearance: none; appearance: none; min-width
 .city__name { font-weight: 600; }
 .city__meta { color: var(--ink-soft); font-size: 13px; }
 
-/* ---------- 여행 목록 · 여행 상세 ---------- */
+/* ---------- 여행 목록 · 장소 목록(한 줄의 모양이 같다) ---------- */
 
 .year__title { margin-top: 16px; padding-bottom: 4px; font-size: 14px; font-weight: 700; color: var(--ink-soft); border-bottom: 1px solid var(--line-strong); }
-.section-head + .trip-list { margin-top: 6px; }
-.trip { border-bottom: 1px solid var(--line); }
-.trip__btn {
+.section-head + .trip-list, .place-list { margin-top: 6px; }
+.trip, .place { border-bottom: 1px solid var(--line); }
+.trip__btn, .place__btn {
   display: block; width: 100%; min-height: 56px; padding: 9px 4px;
   font: inherit; color: var(--ink); text-align: left;
   background: none; border: 0; cursor: pointer; border-radius: 8px;
 }
-.trip__btn:hover { background: var(--paper); }
-.trip__head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.trip__name { display: inline-flex; align-items: baseline; gap: 6px; min-width: 0; }
-.trip__title { font-size: 16px; font-weight: 600; overflow-wrap: anywhere; }
-.trip__meta { display: block; margin-top: 1px; font-size: 13px; color: var(--ink-soft); overflow-wrap: anywhere; }
+.trip__btn:hover, .place__btn:hover { background: var(--paper); }
+.trip__head, .place__head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.trip__name, .place__name { display: inline-flex; align-items: baseline; gap: 6px; min-width: 0; }
+.trip__title, .place__title { font-size: 16px; font-weight: 600; overflow-wrap: anywhere; }
+.trip__meta, .place__meta { display: block; margin-top: 1px; font-size: 13px; color: var(--ink-soft); overflow-wrap: anywhere; }
 .heart { flex: none; color: var(--heart); font-size: 15px; }
 
-.trip-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
-.like-btn.is-on { color: var(--heart); border-color: #e6bcc4; background: #fdf3f5; font-weight: 600; }
-.memo { margin-top: 6px; font-size: 15px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.place-picks { display: flex; width: fit-content; margin-top: 10px; }
+.place-picks + .input { margin-top: 8px; }
+.place-filters { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1.25fr) minmax(0, .9fr); gap: 6px; margin-top: 8px; }
+.place-filters .input { padding-left: 8px; padding-right: 4px; }
+@media (max-width: 359px) { .place-filters { grid-template-columns: 1fr 1fr; } }
 
 /* ---------- 별점 ---------- */
 
@@ -354,20 +359,19 @@ input[type="date"].input { -webkit-appearance: none; appearance: none; min-width
 
 @media (max-width: 599px) { .star-row { gap: 0 4px; } }
 
-/* ---------- 지역 상세 ---------- */
+/* ---------- 상세 화면(지역 · 여행 · 장소) ---------- */
+
+/* 돌아갈 화면의 이름이 길면 줄여서 한 줄로 둔다 */
+.back-btn { display: block; max-width: 100%; padding-top: 10px; padding-bottom: 10px; overflow: hidden; text-overflow: ellipsis; text-align: left; }
 
 .detail__name { margin-top: 2px; font-size: 22px; font-weight: 800; letter-spacing: -.01em; }
 .detail__summary { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 10px; margin-top: 4px; font-size: 14px; color: var(--ink-soft); }
 .detail__summary .stars__bar { font-size: 18px; }
 .detail__summary .stars__num { font-size: 16px; }
 
-.record-list { margin-top: 6px; }
-.record { padding: 12px 0; border-bottom: 1px solid var(--line); }
-.record__head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; }
-.record__name { font-size: 16px; font-weight: 600; overflow-wrap: anywhere; }
-.record__facts { font-size: 14px; color: var(--ink-soft); }
-.record__memo { margin-top: 4px; font-size: 14px; color: var(--ink); white-space: pre-wrap; overflow-wrap: anywhere; }
-.record__actions { display: flex; justify-content: flex-end; gap: 6px; margin-top: 8px; }
+.detail__actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+.like-btn.is-on { color: var(--heart); border-color: #e6bcc4; background: #fdf3f5; font-weight: 600; }
+.memo { margin-top: 6px; font-size: 15px; white-space: pre-wrap; overflow-wrap: anywhere; }
 
 /* ---------- 모달(dialog). 닫힌 dialog 가 보이지 않도록 dialog 자체에는 display 를 주지 않는다 ---------- */
 
@@ -385,7 +389,7 @@ input[type="date"].input { -webkit-appearance: none; appearance: none; min-width
 .modal__actions .btn { min-width: 88px; }
 .modal__actions--stack { flex-direction: column; }
 
-/* 긴 폼(여행): 저장 버튼 줄을 아래에 붙여 두어, 폼이 길어져도 언제나 닿는다 */
+/* 긴 폼(여행, 장소): 저장 버튼 줄을 아래에 붙여 두어, 폼이 길어져도 언제나 닿는다 */
 .modal__body--sticky { padding-bottom: 0; }
 .modal__actions--sticky {
   position: sticky; bottom: 0; margin: 18px -20px 0; padding: 12px 20px 14px;
@@ -420,7 +424,7 @@ input[type="date"].input { -webkit-appearance: none; appearance: none; min-width
   background: var(--accent-soft); border: 1px solid #bfd3dd; border-radius: 999px; cursor: pointer;
 }
 
-/* ---------- 여행 폼 ---------- */
+/* ---------- 여행 폼 · 장소 폼 ---------- */
 
 .date-pair { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
 .date-pair > div { min-width: 0; }
@@ -431,6 +435,8 @@ input[type="date"].input { -webkit-appearance: none; appearance: none; min-width
 .trip-row__name { font-size: 16px; font-weight: 600; overflow-wrap: anywhere; }
 .trip-row .input { margin-top: 6px; }
 .trip-row .star-row { margin-top: 4px; }
+
+.picked { margin-bottom: 6px; font-size: 16px; font-weight: 600; overflow-wrap: anywhere; }
 
 .check { display: flex; align-items: center; gap: 10px; min-height: 44px; font-size: 16px; cursor: pointer; }
 .check input { flex: none; width: 22px; height: 22px; margin: 0; accent-color: var(--heart); }
