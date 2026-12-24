@@ -12,7 +12,7 @@
   const API_BASE = 'https://travel-log-api.ddoddo.workers.dev';
   const LS = { token: 'travel-log:token', cache: 'travel-log:cache', apiBase: 'travel-log:api-base' };
   const LEGACY_KEYS = ['travel-log:data', 'travel-log:gh']; // 이전 버전이 남긴 키(지운다)
-  const DATA_URL = { kr: 'data/kr-sgg.json', world: 'data/world.json' };
+  const DATA_URL = { kr: 'data/kr-regions.json', world: 'data/world.json' };
 
   const KINDS = [['restaurant', '식당'], ['cafe', '카페'], ['stay', '숙소'], ['sight', '관광지'], ['shop', '상점'], ['etc', '기타']];
   const KIND_LABEL = Object.fromEntries(KINDS);
@@ -29,7 +29,7 @@
   };
   const MAIN_PIECE_RATIO = 0.2;  // 가장 큰 조각 대비 이 비율 이상인 조각만 중심·범위 계산에 쓴다
   const FIT_PAD = { topLeft: [12, 12], bottomRight: [12, 58] }; // 아래쪽은 범례·출처 줄 자리
-  const SEAM_PX = 2.5;           // 강조된 지역의 채움 테두리 굵기(구 사이의 미세한 틈으로 밑선이 비치지 않게)
+  const SEAM_PX = 2.5;           // 강조된 지역의 채움 테두리 굵기(채움 가장자리로 밑선이 비치지 않게)
   const LABEL_PX = 12;
   const HOVER_LABEL_PX = 14;
   const SEARCH_LIMIT = 12;
@@ -136,7 +136,7 @@
     if (raw.type !== 'visit' && raw.type !== 'place') return null;
     if (raw.scope !== 'kr' && raw.scope !== 'world') return null;
     if (typeof raw.regionKey !== 'string' || !regions[raw.scope].has(raw.regionKey)) return null;
-    if (raw.scope === 'world' && raw.regionKey === HOME_COUNTRY) return null; // 한국은 시군구 단위로만 기록한다
+    if (raw.scope === 'world' && raw.regionKey === HOME_COUNTRY) return null; // 한국은 시·군 단위로만 기록한다
     const rating = cleanRating(raw.rating);
     if (rating === null) return null;
 
@@ -354,7 +354,7 @@
       if (y2 < s) s = y2;
       if (y2 > n) n = y2;
     }
-    const stats = { area: Math.abs(a / 2), lng: (w + e) / 2, lat: (s + n) / 2, w: w, s: s, e: e, n: n };
+    const stats = { ring: ring, area: Math.abs(a / 2), lng: (w + e) / 2, lat: (s + n) / 2, w: w, s: s, e: e, n: n };
     if (a) { stats.lng = cx / (3 * a); stats.lat = cy / (3 * a); }
     return stats;
   }
@@ -367,21 +367,32 @@
 
   function featureKey(scope, feature) { return scope === 'kr' ? feature.properties.key : feature.properties.iso; }
 
-  /** 같은 key 의 feature 들을 하나의 지역으로 묶는다(수원시의 구 4개 → '경기 수원시'). */
+  /** 국내 지역을 부르는 이름들. 대도시·세종은 key 가 시도 이름과 같다(부산, 부산시, 부산광역시). */
+  function krNames(p) {
+    return p.key === p.sido_short ? [p.key, p.key + '시', p.sido] : [p.key, p.label, p.sido + p.label];
+  }
+
+  /** 합쳐진 구로 찾는 말(해운대구, 부산 해운대구). 앞에서부터 맞춰 본다 — '대구'에 해운대구가 걸리지 않게. */
+  function krGuTerms(p) {
+    return [].concat(...p.gu.map((gu) => [gu].concat(krNames(p).map((name) => name + gu)))).map(norm);
+  }
+
+  /** feature 를 지역 단위로 묶는다. 국내는 하나가 한 지역이고, 해외는 같은 코드가 여럿일 수 있다(호주). */
   function buildRegions(scope, geojson) {
     const index = regions[scope];
     geojson.features.forEach((feature) => {
       const p = feature.properties;
       const key = featureKey(scope, feature);
       if (scope === 'world' && key === NO_ISO) return;
-      if (!index.has(key)) index.set(key, { scope: scope, key: key, layers: [], pieces: [], name: '', label: '', search: '' });
+      if (!index.has(key)) index.set(key, { scope: scope, key: key, layers: [], pieces: [], name: '', label: '', search: '', guTerms: [] });
       const region = index.get(key);
       const piece = mainPiece(feature.geometry);
       if (!region.pieces.length || piece.area > Math.max.apply(null, region.pieces.map((x) => x.area))) {
         region.name = scope === 'kr' ? p.key : (COUNTRY_ALIAS[key] || p.name_ko); // 패널·검색에 쓰는 이름
-        region.label = scope === 'kr' ? p.sgg : region.name;                      // 지도 이름표
+        region.label = scope === 'kr' ? p.label : region.name;                    // 지도 이름표
         region.sido = scope === 'kr' ? p.sido_short : '';
-        region.search = norm(scope === 'kr' ? p.key + '|' + p.sido + p.sgg : region.name + '|' + p.name_ko + '|' + p.name);
+        region.search = norm(scope === 'kr' ? krNames(p).join('|') : region.name + '|' + p.name_ko + '|' + p.name);
+        if (scope === 'kr') region.guTerms = krGuTerms(p);
       }
       region.pieces.push(piece);
     });
@@ -408,15 +419,41 @@
     return sorted[Math.floor(sorted.length / 2)];
   }
 
+  /** 점([위도, 경도])이 고리 안에 있는가 */
+  function insideRing(pos, ring) {
+    let inside = false;
+    for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+      const x1 = ring[j][0], y1 = ring[j][1], x2 = ring[i][0], y2 = ring[i][1];
+      if ((y1 > pos[0]) !== (y2 > pos[0]) && pos[1] < x1 + (pos[0] - y1) / (y2 - y1) * (x2 - x1)) inside = !inside;
+    }
+    return inside;
+  }
+
+  /** 대도시 이름표 자리: 중심, 막히면 중심과 윤곽 사이 중간쯤(가까운 순). 모두 도시 도형 안이다. */
+  function citySpots(city, feature) {
+    const [lat, lng] = city.center;
+    const ring = mainPiece(feature.geometry).ring;
+    const far = (pos) => Math.hypot(pos[0] - lat, pos[1] - lng);
+    const spots = ring.map((pt) => [(pt[1] + lat) / 2, (pt[0] + lng) / 2]).filter((pos) => insideRing(pos, ring));
+    return [city.center].concat(spots.sort((a, b) => far(a) - far(b)));
+  }
+
   /**
-   * 시도 이름표 후보. 자리는 그 시도에 속한 시군구 중심 가운데 시도 한복판에 가까운 절반에서 고른다
+   * 시도 이름표 후보. 대도시·세종은 그 도시 도형 안에 놓는다(딸린 군이나 섬으로 가지 않게).
+   * 도는 소속 시·군 중심 가운데 도 한복판에 가까운 절반에서 고른다
    * (경기처럼 다른 시도를 둘러싼 곳도 제 땅 위에 놓이고, 먼 섬으로 밀려나지 않는다).
-   * 잘게 나뉜 시도(광역시)부터 자리를 잡는다.
+   * 자리가 좁은 대도시부터, 그다음 잘게 나뉜 도부터 자리를 잡는다.
    */
-  function buildSidoLabels() {
+  function buildSidoLabels(geojson) {
     const groups = new Map();
     regions.kr.forEach((r) => { (groups.get(r.sido) || groups.set(r.sido, []).get(r.sido)).push(r); });
     return Array.from(groups, ([name, list]) => {
+      const city = regions.kr.get(name);
+      // key 를 지역과 같게 두어, 도시에 마우스를 올리면 새 이름표를 겹치지 않고 이 이름표가 굵어진다
+      if (city) {
+        const feature = geojson.features.find((f) => f.properties.key === name);
+        return { key: city.key, text: name, grain: 0, positions: citySpots(city, feature) };
+      }
       const lat = median(list.map((r) => r.center[0]));
       const lng = median(list.map((r) => r.center[1]));
       const far = (r) => Math.hypot(r.center[0] - lat, r.center[1] - lng);
@@ -465,7 +502,7 @@
 
   /**
    * 강조(선택·hover)용 덧그림: 굵은 테두리 선 + 그 위를 덮는 채움. 처음 강조될 때 한 번 만든다.
-   * 선의 안쪽 절반은 채움에 가려 바깥쪽만 보이므로, 구가 여럿인 시(수원 등)도 안쪽 경계 없이 한 덩어리로 강조된다.
+   * 선의 안쪽 절반은 채움에 가려 바깥쪽만 보이므로, 도형이 여럿인 지역도 안쪽 경계 없이 한 덩어리로 강조된다.
    * 둘 다 마우스를 받지 않는다 — 마우스 아래의 원래 도형은 순서를 바꾸지 않아야 클릭이 끊기지 않는다.
    */
   function overlayOf(region) {
@@ -583,7 +620,7 @@
     const summary = summaryOf(region);
     const parts = [region.name];
     if (region.scope === 'world' && region.key === HOME_COUNTRY) {
-      parts.push(summary ? '시군구 ' + summary.regionCount + '곳 방문' : '누르면 국내 지도로');
+      parts.push(summary ? '시·군 ' + summary.regionCount + '곳 방문' : '누르면 국내 지도로');
     } else if (summary) {
       parts.push(summary.visitCount ? '방문 ' + summary.visitCount + '회' : '장소 ' + summary.placeCount + '곳');
     }
@@ -698,9 +735,9 @@
     if (!q) return [];
     const hits = [];
     ['kr', 'world'].forEach((scope) => regions[scope].forEach((region) => {
-      if (region.search.includes(q)) hits.push(region);
+      if (region.search.includes(q) || region.guTerms.some((term) => term.startsWith(q))) hits.push(region);
     }));
-    const rank = (r) => (norm(r.label).startsWith(q) || norm(r.name).startsWith(q) ? 0 : 1);
+    const rank = (r) => (norm(r.name) === q ? 0 : norm(r.label).startsWith(q) || norm(r.name).startsWith(q) ? 1 : 2);
     return hits.sort((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name, 'ko')).slice(0, SEARCH_LIMIT);
   }
 
@@ -759,7 +796,7 @@
     btn.type = 'button';
     const head = h('span', 'region__head');
     head.append(h('span', 'region__name', entry.region.name), starsNode(entry.avg));
-    btn.append(head, h('span', 'region__meta', entry.isHome ? '시군구 ' + entry.regionCount + '곳 방문 · 국내 지도에서 보기' : metaLine(entry)));
+    btn.append(head, h('span', 'region__meta', entry.isHome ? '시·군 ' + entry.regionCount + '곳 방문 · 국내 지도에서 보기' : metaLine(entry)));
     btn.addEventListener('click', () => selectRegion(entry.region, true));
     li.append(btn);
     if (entry.cities.length) {
@@ -1161,7 +1198,7 @@
     }
     buildRegions('kr', geo.kr);
     buildRegions('world', geo.world);
-    sidoLabels = buildSidoLabels();
+    sidoLabels = buildSidoLabels(geo.kr);
     initMap(geo);
     setMode('kr');
     await sync({});
