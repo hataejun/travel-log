@@ -37,7 +37,7 @@
   <section class="map-wrap" aria-label="여행 지도">
     <div id="map"></div>
 
-    <div class="seg modes" role="group" aria-label="지도 종류">
+    <div id="modes" class="seg modes" role="group" aria-label="지도 종류">
       <button type="button" class="seg__btn is-active" data-mode="kr" aria-pressed="true">국내</button>
       <button type="button" class="seg__btn" data-mode="world" aria-pressed="false">세계</button>
     </div>
@@ -53,7 +53,7 @@
     <div id="view-home">
       <dl class="stats">
         <div class="stat stat--wide">
-          <dt>다녀온 시·군</dt>
+          <dt><span class="stat__more">다녀온 </span>시·군</dt>
           <dd><strong id="stat-kr">0</strong> / <span id="stat-kr-total">-</span><span id="stat-kr-special"></span></dd>
           <div class="progress" aria-hidden="true"><div id="stat-kr-bar" class="progress__bar"></div></div>
         </div>
@@ -98,21 +98,27 @@
       <h2 id="region-name" class="detail__name"></h2>
       <p id="region-summary" class="detail__summary"></p>
 
-      <!-- 해외: 도시를 적은 기록이 있을 때만 -->
+      <!-- 해외: 지도나 검색에서 도시를 골랐을 때만 -->
+      <div id="region-picked" class="city-pick" hidden>
+        <p class="city-pick__text"><strong id="region-picked-name"></strong> <span id="region-picked-meta"></span></p>
+        <button type="button" id="region-picked-clear" class="btn btn--small btn--wrap"></button>
+      </div>
+
+      <!-- 해외: 도시를 적은 기록이 있고, 도시를 고르지 않았을 때만 -->
       <div id="region-cities-box" hidden>
         <div class="section-head"><h3 class="section-title">다녀온 도시 <span id="region-city-count" class="count"></span></h3></div>
         <ul id="region-cities" class="cities"></ul>
       </div>
 
       <div class="section-head">
-        <h3 class="section-title">여행 <span id="region-trip-count" class="count"></span></h3>
-        <button type="button" id="btn-add-region-trip" class="btn btn--primary">+ 이 지역으로 여행 기록</button>
+        <h3 class="section-title"><span id="region-trips-title">여행</span> <span id="region-trip-count" class="count"></span></h3>
+        <button type="button" id="btn-add-region-trip" class="btn btn--primary btn--wrap">+ 이 지역으로 여행 기록</button>
       </div>
       <ul id="region-trips" class="trip-list"></ul>
 
       <div class="section-head">
-        <h3 class="section-title">장소 <span id="place-count" class="count"></span></h3>
-        <button type="button" id="btn-add-place" class="btn">+ 장소</button>
+        <h3 class="section-title"><span id="region-places-title">장소</span> <span id="place-count" class="count"></span></h3>
+        <button type="button" id="btn-add-place" class="btn btn--wrap">+ 장소</button>
       </div>
       <ul id="place-list" class="place-list"></ul>
     </div>

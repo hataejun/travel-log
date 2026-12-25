@@ -3,7 +3,11 @@
 # + 나라코드 | 이름 | 영어 이름 | 위도 | 경도 | 다른 이름들(쉼표)     … 자료에 없는 여행지를 더한다
 # = 나라코드 | 자료의 영어 이름 | 화면에 보일 이름(비우면 그대로) | 다른 이름들   … 자료에 있는 도시의 이름을 고치거나 검색어를 더한다
 #
+# * 나라코드 | 영어 이름 | 등급(0~6)   … 지도를 확대할 때 그 도시가 얼마나 먼저 보일지 정한다. 0 이 가장 먼저
+#
+#   홍콩, 싱가포르처럼 도시 이름이 나라 이름과 같아 목록에 도시가 없는 나라는 영어 이름을 비워 적는다(나라 자체가 점과 이름으로 보인다).
 #   같은 영어 이름이 여럿이면 영어 이름 뒤에 @번호를 붙여 고른다(번호는 스크립트가 알려 준다).
+#   * 줄이 없으면 등급은 자료의 것(SCALERANK), + 줄로 더한 곳은 5 다. 6 보다 큰 곳은 지도에 미리 보이지 않는다(검색은 된다).
 #
 # 한 번 배포한 뒤에는 + 줄의 나라코드와 영어 이름을 바꾸지 않는다. 기록에 남는 도시 번호가 여기서 만들어진다.
 # 섬이나 넓은 관광지의 위치는 대략 한가운데다.
@@ -190,3 +194,81 @@
 + JO | 페트라 | Petra | 30.32 | 35.45 |
 = KW | Kuwait City | 쿠웨이트시티 |
 = TZ | Zanzibar | 잔지바르 |
+
+# ---- 행정구역 이름이 붙어 어색한 곳(옛 이름으로 적은 기록도 이어지게 다른 이름에 남긴다) ----
+= KP | Pyongyang | 평양 | 평양직할
+= KP | Nampo | 남포 | 남포특별
+= BE | Brussels | 브뤼셀 | 브뤼셀 시
+= NZ | Manukau | 마누카우 | 마누카우 시
+= CN | Shache | 야르칸드 | 야르칸드현
+= CN | Kuqa | 쿠처 | 쿠처현
+
+# ---- 지도에서 먼저 보일 곳: 많이 가는데 자료의 등급이 낮은 도시 ----
+* JP | Fukuoka | 2
+* JP | Kyoto | 3
+* JP | Okinawa | 3
+* JP | Nagoya | 3
+* JP | Kobe | 4
+* JP | Yokohama | 4
+* JP | Kanazawa | 4
+* JP | Nara | 4
+* JP | Beppu | 4
+* TW | Tainan | 3
+* TW | Hualien | 3
+* CN | Qingdao | 3
+* CN | Zhangjiajie | 4
+* VN | Da Nang | 3
+* VN | Nha Trang | 3
+* VN | Phu Quoc | 4
+* VN | Hue | 4
+* VN | Hoi An | 4
+* VN | Da Lat | 5
+* VN | Hong Gai | 5
+* TH | Phuket | 3
+* TH | Pattaya | 4
+* TH | Chiang Rai | 6
+* PH | Boracay | 4
+* ID | Bali | 2
+* ID | Yogyakarta | 3
+* MY | Kota Kinabalu | 3
+* MY | Malacca | 4
+* LA | Louangphrabang | 5
+* GU | Tumon | 3
+* MP | Saipan | 3
+* US | Las Vegas | 2
+* US | Orlando | 3
+* FR | Nice | 4
+* CH | Interlaken | 4
+* CH | Luzern | 4
+* ES | Granada | 4
+* AT | Salzburg | 4
+* HR | Dubrovnik | 4
+* GR | Santorini | 4
+* GB | Edinburgh | 4
+* TR | Cappadocia | 4
+* TR | Antalya | 3
+
+# ---- 도시가 목록에 없는 나라(나라 이름으로 보인다) ----
+* HK | | 0
+* SG | | 0
+* MO | | 2
+* MC | | 4
+* VA | | 5
+* SM | | 5
+* XK | | 5
+
+# ---- 여행으로는 거의 가지 않는데 자료의 등급이 높은 마을: 더 확대했을 때만 ----
+* US | Nome | 6
+* US | Utqiaġvik | 6
+* US | Prudhoe Bay | 6
+* US | Bethel | 6
+* US | Point Hope | 6
+* US | Cold Bay | 6
+* US | Kodiak | 6
+* US | Valdez | 6
+
+# ---- 넓은 지역의 이름: 도시 이름들보다 뒤에 ----
+* JP | Hokkaido | 6
+* US | Alaska | 6
+* IT | Sicily | 6
+* AU | Tasmania | 6

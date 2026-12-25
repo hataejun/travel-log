@@ -79,6 +79,7 @@ ul { list-style: none; }
 .btn--danger:hover { background: #f8e9e7; }
 .btn--quiet { border-color: transparent; background: none; padding-left: 4px; color: var(--ink-soft); }
 .btn--small { padding: 6px 12px; font-size: 14px; }
+.btn--wrap { white-space: normal; word-break: keep-all; overflow-wrap: anywhere; } /* 고른 도시나 나라의 이름이 들어가 길어질 수 있는 버튼 */
 
 .input {
   width: 100%; min-height: 44px; padding: 9px 12px;
@@ -225,11 +226,16 @@ input[type="date"].input { -webkit-appearance: none; appearance: none; min-width
 .leaflet-container path { -webkit-tap-highlight-color: transparent; }
 
 .leaflet-labels-pane, .leaflet-cities-pane { pointer-events: none; }
+#map.is-on-city { cursor: pointer; } /* 바다 위의 도시 점이나 이름도 누를 수 있다는 표시(도형 위에서는 원래 손가락 모양이다) */
 
 /* 해외 도시 점: 진한 속 + 흰 테두리. 밝은 채움색 위에서는 속이, 진한 초록(별점 4.5 이상) 위에서는 테두리가 또렷하다.
    보고 있는 상세의 도시는 더 크고, 테두리 바깥에 진한 고리가 하나 더 있다(크기는 app.js 의 CITY_DOT_PX). */
 .city-dot { background: #6d0f2c; border: 2px solid #fff; border-radius: 50%; box-shadow: 0 0 2px rgba(20, 25, 29, .8); }
 .city-dot.is-on { border-width: 3px; box-shadow: 0 0 0 2px #6d0f2c; }
+/* 골랐지만 아직 가 보지 않은 도시: 같은 크기에 속만 희다 */
+.city-dot.is-new { background: #fff; }
+/* 가 보지 않은 주요 도시: 작고 흐린 점(크기는 app.js 의 MAJOR_DOT_PX) */
+.major-dot { background: #7b828c; border: 1.5px solid #fff; border-radius: 50%; box-shadow: 0 0 1px rgba(20, 25, 29, .7); }
 
 /* 이름표: 상자 없이 글자만. 밝은 채움색 위는 어두운 글자 + 흰 테두리 그림자,
    진한 채움색(별점 4.5 이상) 위는 흰 글자 + 어두운 테두리 그림자.
@@ -250,6 +256,10 @@ input[type="date"].input { -webkit-appearance: none; appearance: none; min-width
 .map-label--left span { transform: translate(calc(-100% - 12px), -50%); }
 .map-label--below span { transform: translate(-50%, 9px); }
 .map-label--above span { transform: translate(-50%, calc(-100% - 9px)); }
+/* 가 보지 않은 주요 도시의 이름은 옅고 작게, 고른 도시의 이름은 굵게 */
+.map-label--major span { font-size: 11px; font-weight: 500; color: #565d68; }
+.map-label--major.map-label--on-dark span { color: #dfe9e5; }
+.map-label--picked span { font-weight: 800; }
 .map-label.is-hover { z-index: 1000 !important; }
 .map-label.is-hover span { font-size: 14px; font-weight: 800; color: #14191d; }
 .map-label--on-dark.is-hover span { color: #fff; }
@@ -316,8 +326,9 @@ input[type="date"].input { -webkit-appearance: none; appearance: none; min-width
 
 /* 폰(세로와 가로 모두): 통계를 낮은 한 줄로 줄여 다녀온 지역 목록이 먼저 보이게 한다 */
 @media (max-width: 599px), (orientation: landscape) and (max-height: 500px) {
-  .stats { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0 12px; padding: 6px 12px; background: var(--paper); border-radius: var(--radius); }
-  .stat, .stat--wide { display: flex; align-items: baseline; gap: 5px; padding: 0; background: none; }
+  .stats { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0 10px; padding: 6px 12px; background: var(--paper); border-radius: var(--radius); }
+  .stat, .stat--wide { display: flex; align-items: baseline; gap: 5px; padding: 0; white-space: nowrap; background: none; }
+  .stat__more { display: none; } /* "17 / 167 · 독도"까지 한 줄에 들어가게 */
   .stat dt, .stat dd { font-size: 13px; }
   .stat strong { font-size: 15px; }
   .progress { display: none; }
@@ -341,7 +352,7 @@ input[type="date"].input { -webkit-appearance: none; appearance: none; min-width
 
 .section-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 20px; }
 .section-head--first { margin-top: 0; }
-.section-title { font-size: 16px; font-weight: 700; }
+.section-title { min-width: 0; font-size: 16px; font-weight: 700; word-break: keep-all; }
 .count { margin-left: 2px; font-size: 14px; font-weight: 600; color: var(--ink-faint); }
 
 .empty { padding: 18px 4px; font-size: 14px; color: var(--ink-faint); }
@@ -356,14 +367,29 @@ input[type="date"].input { -webkit-appearance: none; appearance: none; min-width
 }
 .region__btn:hover { background: var(--paper); }
 .region__head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.region__name { font-size: 16px; font-weight: 600; overflow-wrap: anywhere; }
+.region__name { font-size: 16px; font-weight: 600; word-break: keep-all; overflow-wrap: anywhere; }
 .region__meta { display: block; margin-top: 1px; font-size: 13px; color: var(--ink-soft); }
 
-.cities { margin: 0 0 10px 4px; padding-left: 12px; border-left: 2px solid var(--line); }
-.city { display: flex; flex-wrap: wrap; gap: 0 8px; padding: 3px 0; font-size: 14px; }
+.cities { margin: 0 0 10px 4px; padding-left: 6px; border-left: 2px solid var(--line); }
+.city__line { display: flex; flex-wrap: wrap; align-items: center; align-content: center; gap: 0 8px; padding: 3px 6px; font-size: 14px; }
+/* 목록에 있는 도시는 누르면 그 도시를 고른다. 손가락으로 누르기 쉽게 44px 로 둔다 */
+.city__btn {
+  width: 100%; min-height: 44px; font: inherit; font-size: 14px; color: var(--ink); text-align: left;
+  background: none; border: 0; border-radius: 8px; cursor: pointer; -webkit-tap-highlight-color: transparent;
+}
+.city__btn:hover { background: var(--paper); }
 .section-head + .cities { margin-top: 8px; }
 .city__name { font-weight: 600; }
 .city__meta { color: var(--ink-soft); font-size: 13px; }
+
+/* 지도나 검색, 목록에서 고른 도시. 나라 이름이 길면 버튼이 아랫줄로 내려간다 */
+.city-pick {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 6px 8px;
+  margin-top: 10px; padding: 6px 6px 6px 12px; background: var(--accent-soft); border-radius: var(--radius);
+}
+.city-pick__text { flex: 1 1 150px; min-width: 0; font-size: 14px; color: var(--ink-soft); word-break: keep-all; overflow-wrap: anywhere; }
+.city-pick__text strong { margin-right: 4px; font-size: 16px; color: var(--ink); }
+.city-pick .btn { flex: 0 1 auto; max-width: 100%; }
 
 /* ---------- 시·도 화면: 시·군 고르기 버튼 ---------- */
 
@@ -395,8 +421,9 @@ input[type="date"].input { -webkit-appearance: none; appearance: none; min-width
 .trip__btn:hover, .place__btn:hover { background: var(--paper); }
 .trip__head, .place__head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .trip__name, .place__name { display: inline-flex; align-items: baseline; gap: 6px; min-width: 0; }
-.trip__title, .place__title { font-size: 16px; font-weight: 600; overflow-wrap: anywhere; }
-.trip__meta, .place__meta { display: block; margin-top: 1px; font-size: 13px; color: var(--ink-soft); overflow-wrap: anywhere; }
+/* 긴 이름은 낱말 사이에서 줄을 바꾼다. 한 줄보다 긴 낱말만 중간에서 끊는다 */
+.trip__title, .place__title { font-size: 16px; font-weight: 600; word-break: keep-all; overflow-wrap: anywhere; }
+.trip__meta, .place__meta { display: block; margin-top: 1px; font-size: 13px; color: var(--ink-soft); word-break: keep-all; overflow-wrap: anywhere; }
 .heart { flex: none; color: var(--heart); font-size: 15px; }
 
 .place-picks { display: flex; width: fit-content; margin-top: 10px; }
@@ -435,7 +462,7 @@ input[type="date"].input { -webkit-appearance: none; appearance: none; min-width
 /* 돌아갈 화면의 이름이 길면 줄여서 한 줄로 둔다 */
 .back-btn { display: block; max-width: 100%; padding-top: 10px; padding-bottom: 10px; overflow: hidden; text-overflow: ellipsis; text-align: left; }
 
-.detail__name { margin-top: 2px; font-size: 22px; font-weight: 800; letter-spacing: -.01em; }
+.detail__name { margin-top: 2px; font-size: 22px; font-weight: 800; letter-spacing: -.01em; word-break: keep-all; overflow-wrap: anywhere; }
 .detail__summary { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 10px; margin-top: 4px; font-size: 14px; color: var(--ink-soft); }
 .detail__summary .stars__bar { font-size: 18px; }
 .detail__summary .stars__num { font-size: 16px; }

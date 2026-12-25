@@ -13,7 +13,7 @@
   const API_BASE = 'https://travel-log-api.ddoddo.workers.dev';
   const LS = { token: 'travel-log:token', cache: 'travel-log:cache', apiBase: 'travel-log:api-base' };
   const LEGACY_KEYS = ['travel-log:data', 'travel-log:gh']; // 이전 버전이 남긴 키(지운다)
-  const DATA_URL = { kr: 'data/kr-regions.json', world: 'data/world.json', cities: 'data/cities.json' };
+  const DATA_URL = { kr: 'data/kr-regions.json', world: 'data/world.json', cities: 'data/cities.json', majors: 'data/cities-major.json' };
 
   const KINDS = [['restaurant', '식당'], ['cafe', '카페'], ['stay', '숙소'], ['sight', '관광지'], ['shop', '상점'], ['etc', '기타']];
   const KIND_LABEL = Object.fromEntries(KINDS);
@@ -44,15 +44,17 @@
   const MAX_FOCUS_LNG = 180;     // 도시 위치를 더해 경도 폭이 이보다 넓어지면(날짜변경선을 건너면) 더하지 않는다
   const FIT_PAD = { topLeft: [12, 12], bottomRight: [12, 58] }; // 아래쪽은 범례·출처 줄 자리
   const FOCUS_PAD = { topLeft: [48, 48], bottomRight: [48, 48] };
-  const FOCUS_PAD_LOW = { topLeft: [24, 68], bottomRight: [24, 60] }; // 낮은 지도(폰): 위쪽 국내·세계 버튼과 아래쪽 범례를 피한다
+  const FOCUS_PAD_LOW = { topLeft: [24, 68], bottomRight: [24, 28] }; // 낮은 지도(폰): 위쪽 국내·세계 버튼과 아래쪽 출처 줄을 피한다(범례는 padOf 가 잰다)
   const LOW_MAP_PX = 400;
-  const LEGEND_GAP = 4;          // 범례 위로 띄우는 간격
+  const EAST_END = '경북 울릉군'; // 낮은 지도의 국내 전체 보기에서 국내·세계 버튼에 가리지 않게 할 곳(clearModes)
+  const LEGEND_GAP = 4;          // 범례나 버튼에서 띄우는 간격
   const AUTO_VIEW_MS = 700;      // 앱이 지도를 맞춘 뒤 이 시간 안에 시작된 확대·축소는 앱이 한 것으로 본다(맞추는 애니메이션)
   const TAP_WAIT_MS = 280;       // 손가락으로 누른 뒤 고르기까지 기다리는 시간. 그 안에 한 번 더 누르면 두 번 톡(지도 확대)이다
   const TAP_NEAR_PX = 16;        // 손가락이 빈 곳을 눌렀을 때 이 거리 안에서 가장 가까운 지역을 고른다
   const TAP_SLOP_PX = 10;        // 누른 채 이보다 많이 움직였으면 끌기로 본다
   const BIG_ENOUGH_PX = 32;      // 화면에서 짧은 변이 이만큼 되는 시·군은 시·도를 거치지 않고 바로 고른다
   const SPECIAL_PX = 16;         // 독도: 지도를 줄여도 긴 변이 이보다 작아지지 않게 모양 그대로 키워 그린다
+  const SPECIAL_NEAR = { '경북 독도': '경북 울릉군' }; // 바다에 홀로 있는 곳을 볼 때 함께 보일 곳(어디쯤인지 알 수 있게)
   const SEAM_PX = 2.5;           // 강조된 지역의 채움 테두리 굵기(채움 가장자리로 밑선이 비치지 않게)
   const LABEL_PX = 12;
   const HOVER_LABEL_PX = 14;
@@ -60,6 +62,17 @@
   const CITY_LABEL_GAP = 9;      // 점 한가운데에서 도시 이름표 상자까지(스타일시트의 .map-label--right 등과 맞춘다)
   const CITY_LABEL_SIDES = { right: [1, 0], left: [-1, 0], below: [0, 1], above: [0, -1] }; // 앞에 있을수록 먼저 시도한다
   const CITY_LABEL_ZOOM = 1;     // 세계 전체 보기보다 이만큼 확대되면 도시 이름표를 모두 띄운다
+  // 가 보지 않은 주요 도시(data/cities-major.json 의 등급, 0 이 가장 중요): [이 줌부터, 이 등급까지]. 세계 전체 보기에서는 띄우지 않는다
+  const MAJOR_RANK_AT = [[6, 6], [5, 4], [4, 3], [3, 2], [-Infinity, 0]];
+  const MAJOR_RANK_BONUS = 2;    // 보고 있는 나라는 이만큼 낮은 등급의 도시까지 띄우고, 그동안 다른 나라는 이만큼 더 중요한 도시만 남긴다
+  const MAJOR_KEEP_RANK = 1;     // 보고 있는 나라의 이 등급까지는 다녀온 도시의 이름보다 먼저 자리를 잡는다(도쿄가 빠지지 않게)
+  const MAJOR_MAX = 30;          // 나라 하나를 보고 있을 때 띄우는 주요 도시의 수. 넓은 나라(중국, 미국)가 도시로 뒤덮이지 않게 중요한 순으로 자른다
+  const MAJOR_DOT_PX = 8;        // 주요 도시 점의 지름(흰 테두리 포함)
+  const MAJOR_LABEL_PX = 11;
+  const MAJOR_MARGIN_PX = 40;    // 화면 밖으로 이만큼까지의 주요 도시는 함께 놓는다(조금 끌어도 빈 곳이 보이지 않게)
+  const CITY_HIT_PX = { mouse: 10, finger: 18 }; // 누른 곳에서 이 거리 안에 도시 점이 있으면 그 도시를 고른 것으로 본다
+  const TINY_PX = 16;            // 화면에서 짧은 변이 이보다 작은 나라의 도형을 누르면, 그 위에 이웃 나라의 도시가 겹쳐 있어도 누른 나라를 고른다
+  const PICKED_CLEAR_PX = 36;    // 고른 도시의 점을 가운데로 하는 이 크기의 자리에는 다른 도시의 이름표를 놓지 않는다
   const SEARCH_LIMIT = 12;
   const CITY_SUGGEST_LIMIT = 5;
   const SYNC_STALE_MS = 30 * 1000;
@@ -187,6 +200,7 @@
     tab: 'map',          // 'map' | 'trips' | 'places'
     mode: 'kr',          // 'kr' | 'world'
     selected: null,      // 선택된 지역(region 객체)
+    city: null,          // 선택된 나라에서 고른 도시(목록의 도시 객체). 지역 상세에서만 있다
     sido: '',            // 시·군을 고르고 있는 시·도(손가락으로 시·도를 먼저 눌렀을 때). 지역 상세에서는 비어 있다
     tripId: '',          // 상세를 보고 있는 여행
     placeId: '',         // 상세를 보고 있는 장소
@@ -216,13 +230,17 @@
   let paintedSido = '';                                // 지도에 윤곽을 그려 둔 시·도
   let labelSido = '';                                  // 이름표를 놓을 때의 시·도
   let viewTouched = false;                             // 앱이 맞춘 뒤로 사용자가 지도를 직접 옮기거나 확대했는가
+  let nearCity = false;                                // 앱이 마지막으로 맞춘 화면이 고른 도시의 주변인가(나라 전체가 아니라)
   let autoUntil = 0;                                   // 이 시각까지의 확대·축소는 앱이 맞추는 중인 것
   let map = null;
   let labelLayer = null;
   let cityLayer = null;
   let wholeZoom = 0;                                   // 지금 지도의 전체 보기 줌
   let hoverMarker = null;
-  let shownLabels = new Map();                         // key → { marker, box }
+  let hoverCity = null;                                // 마우스가 점이나 이름 위에 있는 도시
+  let shownLabels = new Map();                         // key → { marker, box, city }. city 는 그 이름을 누르면 고를 도시(없으면 null)
+  let shownDots = new Map();                           // 지금 점이 찍혀 있는 도시 → 점의 반지름(누른 곳에서 가까운 도시를 찾는 데 쓴다)
+  let markedView = '';                                 // 점과 이름표를 마지막으로 그렸을 때의 화면 위치
   const layers = { kr: null, world: null };
   const wholeBounds = { kr: null, world: null };       // 전체 보기의 범위
 
@@ -329,6 +347,27 @@
       country.list.forEach((city) => add(city.other[city.other.length - 1], city));
     });
     cities = next;
+  }
+
+  // 주요 도시 [{ city, rank }] (data/cities-major.json, 중요한 순). 못 받으면 비어 있고, 그때는 다녀온 도시만 지도에 나온다.
+  // 목록에 자기 도시가 없는 나라(홍콩, 싱가포르처럼 도시 이름이 나라 이름과 같은 곳)는 나라 자체가 도시처럼 들어 있다(wholeSpot).
+  let majors = [];
+
+  /** 나라 자체를 도시처럼 점과 이름으로 보일 때의 값. 고르면 도시 없이 그 나라가 열린다. */
+  function wholeSpot(region) { return { id: region.key, region: region, name: region.label, pos: region.center, whole: true }; }
+
+  /** 자기 도시가 목록에 없는 나라인가 */
+  function lacksCities(region) { return region.scope === 'world' && !isHomeCountry(region) && cities.loaded && !cities.byCountry.has(region.key); }
+
+  /** 주요 도시 목록이 도착하면 도시 목록과 이어 둔다(도시 목록을 먼저 받아야 한다). */
+  function adoptMajors(rows) {
+    if (!Array.isArray(rows)) return;
+    const spotOf = (id) => {
+      const region = cities.byId.has(id) ? null : findRegion('world', id);
+      return cities.byId.get(id) || (region && lacksCities(region) ? wholeSpot(region) : null);
+    };
+    majors = rows.filter(Array.isArray).map(([id, rank]) => ({ city: spotOf(id), rank: rank })).filter((major) => major.city);
+    if (map && state.mode === 'world') renderMarks();
   }
 
   /** 그 나라의 도시 가운데 이름이나 다른 이름이 정확히 맞는 것. 없으면 null. */
@@ -685,9 +724,9 @@
     });
 
     byRegion.forEach((entry) => {
-      entry.places.sort((a, b) => a.name.localeCompare(b.name, 'ko'));
+      [entry].concat(Array.from(entry.cityMap.values())).forEach((bucket) => bucket.places.sort((a, b) => a.name.localeCompare(b.name, 'ko')));
       // 한 나라 안의 도시별 묶음(도시를 적은 기록만). 많이 쓴 도시가 앞에 온다. listed 는 목록의 도시(없으면 null).
-      entry.cities = Array.from(entry.cityMap.values(), (b) => Object.assign({ name: b.name, listed: b.listed }, summarize(b.visits, b.tripRatings, b.places)))
+      entry.cities = Array.from(entry.cityMap.values(), (b) => Object.assign(b, summarize(b.visits, b.tripRatings, b.places)))
         .sort((a, b) => (b.tripCount + b.placeCount) - (a.tripCount + a.placeCount) || a.name.localeCompare(b.name, 'ko'));
       Object.assign(entry, summarize(entry.visits, entry.tripRatings, entry.places));
     });
@@ -921,8 +960,12 @@
     layers.kr = buildLayer('kr', geo.kr);
     layers.world = buildLayer('world', geo.world);
     Object.keys(layers).forEach((scope) => { wholeBounds[scope] = layers[scope].getBounds(); }); // 독도를 키우기 전에 재어 둔다
-    map.on('zoomend', () => { growSpecials(); renderMarks(); });
+    map.on('zoomend', () => { growSpecials(); renderMarks(); dropHoverCity(); });
+    // 세계 지도를 옮기면 새로 화면에 들어온 주요 도시를 띄운다. 확대·축소 뒤의 moveend 는 zoomend 에서 이미 그렸으므로 넘긴다.
+    map.on('moveend', () => { if (state.mode === 'world' && viewSpot() !== markedView) renderMarks(); });
     map.on('click', onMapClick);
+    map.on('mousemove', onMapMove);
+    map.on('mouseout', dropHoverCity);
     map.on('dblclick', cancelTap);
     // 사용자가 직접 끌거나 확대했는지 적어 둔다. 앱이 맞추는 중의 확대·축소는 세지 않는다.
     map.on('dragstart', () => { viewTouched = true; cancelTap(); });
@@ -932,6 +975,7 @@
     // 보이는 채로 크기만 바뀌면(안내 띠, 기기 회전, 주소창) 지금 화면에 맞게 다시 맞춘다 — 낮아진 지도에서 제주가 범례에 가리지 않게.
     // 사용자가 직접 옮기거나 확대한 화면은 건드리지 않는다.
     map.on('resize', (event) => {
+      renderLegend();
       if (!event.oldSize.x || !event.oldSize.y) { fitModeView(); focusMap(); return; }
       if (!mapVisible()) return;
       updateZoomLimits();
@@ -1072,7 +1116,13 @@
     return size.x > 0 && size.y > 0;
   }
 
+  /** 화면 좌표를 잴 수 있는가. 숨겨진 채로 시작한 지도는 아직 맞춘 적이 없어 줌이 없다. */
+  function mapReady() { return mapVisible() && map.getZoom() !== undefined; }
+
   function isLowMap() { return map.getSize().y < LOW_MAP_PX; }
+
+  /** 낮은 지도(폰)에서 해외의 상세를 볼 때는 범례가 도시를 가리므로 숨긴다. 지도를 맞추기 전에 불러야 여백(padOf)이 맞는다. */
+  function renderLegend() { $('legend').hidden = isLowMap() && state.mode === 'world' && screenRegions().length > 0; }
 
   /**
    * 지도를 맞출 때의 가장자리 여백. 아래쪽은 범례와 출처 줄이 실제로 차지하는 만큼 넓힌다
@@ -1087,6 +1137,23 @@
     return { topLeft: base.topLeft, bottomRight: [base.bottomRight[0], bottom] };
   }
 
+  /**
+   * 낮은 지도(폰)의 국내 전체 보기에서는 울릉도가 국내·세계 버튼 밑에 들어간다. 지도의 크기는 그대로 두고 남는 자리만 써서,
+   * 아래로 붙이고 그래도 가리면 가리지 않을 만큼만 왼쪽으로 옮기는 여백을 돌려준다.
+   */
+  function clearModes(pad) {
+    const [left, top] = pad.topLeft, [right, bottom] = pad.bottomRight;
+    const buttons = $('modes'), whole = wholeBounds.kr, east = regions.kr.get(EAST_END).bounds;
+    if (!buttons.getBoundingClientRect) return pad;
+    const zoom = map.getBoundsZoom(whole, false, L.point(pad.topLeft).add(pad.bottomRight));
+    const nw = map.project(whole.getNorthWest(), zoom), se = map.project(whole.getSouthEast(), zoom), corner = map.project([east[1][0], east[1][1]], zoom);
+    const spareX = Math.max(0, map.getSize().x - left - right - (se.x - nw.x) - 1), spareY = Math.max(0, map.getSize().y - top - bottom - (se.y - nw.y) - 1);
+    const box = buttons.getBoundingClientRect(), frame = $('map').getBoundingClientRect();
+    const covered = top + spareY + corner.y - nw.y < box.bottom - frame.top + LEGEND_GAP;
+    const over = left + spareX / 2 + corner.x - nw.x - (box.left - frame.left - LEGEND_GAP);
+    return { topLeft: [left, top + spareY], bottomRight: [right + (covered ? Math.max(0, Math.min(spareX, over * 2)) : 0), bottom] };
+  }
+
   /** 앱이 지도를 맞추기 시작한다: 사용자가 손댄 표시를 지우고, 곧 이어질 확대·축소를 앱이 한 것으로 친다. */
   function autoView() {
     viewTouched = false;
@@ -1098,13 +1165,16 @@
     map.setMinZoom(0);
     const fitPad = padOf(FIT_PAD);
     const pad = L.point(fitPad.topLeft).add(fitPad.bottomRight);
+    const before = wholeZoom;
     wholeZoom = map.getBoundsZoom(modeBounds(), false, pad);
     map.setMinZoom(wholeZoom - 0.25); // 전체 보기보다 조금만 더 축소 가능
+    // 전체 보기의 기준이 바뀌었으면(지도 크기가 달라졌다) 도시를 띄울 줌인지 다시 따진다
+    if (state.mode === 'world' && wholeZoom !== before) renderMarks();
   }
 
   function setMode(mode) {
     const stale = [state.hover, state.selected].filter(Boolean).concat(Array.from(state.highlight), state.sido ? sidos.get(state.sido) : []);
-    if (state.selected && state.selected.scope !== mode) { state.selected = null; state.trail = []; } // 그 모드의 전체 목록으로
+    if (state.selected && state.selected.scope !== mode) { state.selected = null; state.city = null; state.trail = []; } // 그 모드의 전체 목록으로
     if (state.sido && mode !== 'kr') { state.sido = ''; state.trail = []; }
     cancelTap();
     state.mode = mode;
@@ -1115,6 +1185,7 @@
     Object.keys(layers).forEach((scope) => {
       if (scope === mode) layers[scope].addTo(map); else layers[scope].remove();
     });
+    renderLegend();
     fitModeView();
     renderAll();
   }
@@ -1123,15 +1194,28 @@
   function fitModeView() {
     if (!mapVisible()) return;
     autoView();
-    const pad = padOf(FIT_PAD);
     // 앞 모드의 제한을 먼저 풀고 → 화면을 맞춘 뒤 → 새 제한을 건다.
     // (제한부터 걸면 Leaflet 이 줌 애니메이션을 시작해, 방금 맞춘 화면을 애니메이션이 끝나며 되돌린다.)
     // 이동 한계(maxBounds)는 넉넉히 준다. 좁으면 낮은 지도에서 방금 맞춘 화면이 한계 안으로 밀려 제주가 범례에 가린다.
     const bounds = modeBounds();
     map.setMinZoom(0).setMaxZoom(MAP_RULES.kr.maxZoom).setMaxBounds(null);
+    const pad = state.mode === 'kr' && isLowMap() ? clearModes(padOf(FIT_PAD)) : padOf(FIT_PAD);
     map.fitBounds(bounds, { animate: false, paddingTopLeft: pad.topLeft, paddingBottomRight: pad.bottomRight });
-    map.setMaxBounds(bounds.pad(0.5)).setMaxZoom(MAP_RULES[state.mode].maxZoom);
+    map.setMaxBounds(state.mode === 'world' ? worldLimit() : bounds.pad(0.5)).setMaxZoom(MAP_RULES[state.mode].maxZoom);
     updateZoomLimits();
+  }
+
+  /**
+   * 세계 지도의 이동 한계. 방금 맞춘 전체 보기의 가운데에서 위아래로 같은 거리다.
+   * 메르카토르 지도는 위도 85도에서 끝나 그 너머로는 여유를 줄 수 없다. 육지(북위 84도 ~ 남위 58도)의 범위를 그냥 넓히면 남쪽만 넓어지고,
+   * 화면이 한계보다 크면 Leaflet 이 한계의 가운데를 화면 가운데로 옮기므로 육지가 위로 쏠린다.
+   */
+  function worldLimit() {
+    const zoom = map.getZoom();
+    const middle = map.project(map.getCenter(), zoom).y;
+    const half = Math.min(middle - map.project([90, 0], zoom).y, map.project([-90, 0], zoom).y - middle);
+    const latAt = (y) => map.unproject([0, y], zoom).lat;
+    return [[latAt(middle + half), -360], [latAt(middle - half), 360]];
   }
 
   /** 지역들과 도시들이 모두 들어가는 범위. 도시 때문에 날짜변경선 너머까지 넓어지면 그 도시는 넣지 않는다. */
@@ -1146,19 +1230,22 @@
   }
 
   /** 범위가 화면에 들어오게 지도를 옮긴다. still 이면 애니메이션 없이(지도 크기가 바뀌어 다시 맞출 때). */
-  function fitView(bounds, base, still, maxZoom) {
+  function fitView(bounds, base, still) {
     const pad = padOf(base);
-    const options = { maxZoom: maxZoom || MAP_RULES[state.mode].focusZoom, paddingTopLeft: pad.topLeft, paddingBottomRight: pad.bottomRight };
+    const options = { maxZoom: MAP_RULES[state.mode].focusZoom, paddingTopLeft: pad.topLeft, paddingBottomRight: pad.bottomRight };
     if (still) options.animate = false;
     autoView();
     map.fitBounds(bounds, options);
   }
 
-  /** 지역들과 도시들이 모두 보이게 지도를 옮긴다(하와이 여행이면 미국 본토와 하와이가 함께). 독도만이면 두 섬의 모양이 보이게 끝까지 확대한다. */
+  /** 지역들과 도시들이 모두 보이게 지도를 옮긴다(하와이 여행이면 미국 본토와 하와이가 함께). 독도만이면 울릉도까지 보이게 한다. */
   function fitRegions(list, cityList, still) {
-    const maxZoom = list.every((region) => region.special) ? MAP_RULES.kr.maxZoom : 0;
-    fitView(focusBounds(list, cityList), isLowMap() ? FOCUS_PAD_LOW : FOCUS_PAD, still, maxZoom);
+    const around = list.every((region) => region.special) ? list.map((region) => regions.kr.get(SPECIAL_NEAR[region.key])).filter(Boolean) : [];
+    fitView(focusBounds(list.concat(around), cityList), isLowMap() ? FOCUS_PAD_LOW : FOCUS_PAD, still);
   }
+
+  /** 도시 하나의 주변이 보이게 맞춘다(나라를 맞출 때의 가장 큰 줌으로). */
+  function fitCity(city, still) { fitView([city.pos, city.pos], isLowMap() ? FOCUS_PAD_LOW : FOCUS_PAD, still); }
 
   /**
    * 시·도 하나가 화면에 차게 맞춘다. 낮은 지도(폰)에서는 시·군이 조금이라도 크게 보이도록 전체 보기와 같은 좁은 여백을 쓴다
@@ -1168,11 +1255,16 @@
     fitView(focusBounds(sidos.get(name), []), isLowMap() ? FIT_PAD : FOCUS_PAD, still);
   }
 
-  /** 지금 화면에 맞게 지도를 맞춘다: 상세면 그 상세의 지역들, 시·도 화면이면 그 시·도, 목록이면 전체 보기. */
+  /**
+   * 지금 화면에 맞게 지도를 맞춘다: 고른 도시가 있으면 그 주변, 상세면 그 상세의 지역들, 시·도 화면이면 그 시·도, 목록이면 전체 보기.
+   * still(지도 크기가 바뀌어 다시 맞출 때)이면 보던 기준을 지킨다: 나라 전체를 보다가 지도에서 도시를 골랐으면 나라 전체 그대로.
+   */
   function focusMap(still) {
+    if (!still) nearCity = !!state.city;
     if (!map || !mapVisible()) return;
     const list = screenRegions().filter((region) => region.scope === state.mode);
-    if (list.length) fitRegions(list, state.mode === 'world' ? screenCities() : [], still);
+    if (state.city && nearCity) fitCity(state.city, still);
+    else if (list.length) fitRegions(list, state.mode === 'world' ? recordedCities() : [], still);
     else if (state.sido && state.mode === 'kr') fitSido(state.sido, still);
     else fitModeView();
   }
@@ -1199,20 +1291,28 @@
     return state.selected ? [state.selected] : [];
   }
 
-  /** 열려 있는 상세의 도시들(목록에 있는 것만). 지역 상세면 그 나라에 기록된 도시 전부. */
-  function screenCities() {
+  /** 열려 있는 상세에 기록된 도시들(목록에 있는 것만). 지역 상세면 그 나라에 기록된 도시 전부. */
+  function recordedCities() {
     const trip = currentTrip(), place = currentPlace();
     const entry = state.selected ? summaryOf(state.selected) : null;
     const found = trip ? trip.regions.map(listedCity) : place ? [listedCity(place)] : entry ? entry.cities.map((city) => city.listed) : [];
     return found.filter(Boolean);
   }
 
-  // 화면 하나 = { tab, region, tripId, placeId, sido }. 넷 다 비어 있으면 그 탭의 목록이다.
+  /** 열려 있는 상세의 도시들: 기록된 도시와 지금 고른 도시 */
+  function screenCities() { return state.city ? recordedCities().concat(state.city) : recordedCities(); }
+
+  /** 지도에서 크게 강조할 도시들. 고른 도시가 있으면 그 도시만. */
+  function focusCities() { return state.city ? [state.city] : screenCities(); }
+
+  // 화면 하나 = { tab, region, tripId, placeId, sido, city }. 탭 말고 모두 비어 있으면 그 탭의 목록이다.
   // sido 만 있으면 그 시·도의 시·군을 고르는 화면이다(손가락으로 시·도를 먼저 눌렀을 때).
   // 상세에서 다른 상세를 열 때마다 보던 화면을 state.trail 에 쌓고, 뒤로 가면 하나씩 꺼낸다.
+  // city 는 지역 상세에서 고른 도시다. 화면을 구별하는 값은 아니어서(sameScreen) 같은 나라에서 도시를 바꿔 골라도 이력이 쌓이지 않고,
+  // 도시를 고른 채 여행이나 장소를 열었다가 뒤로 가면 그 도시를 고른 화면으로 돌아온다.
 
-  function currentScreen() { return { tab: state.tab, region: state.selected, tripId: state.tripId, placeId: state.placeId, sido: state.sido }; }
-  function listScreen(tab) { return { tab: tab, region: null, tripId: '', placeId: '', sido: '' }; }
+  function currentScreen() { return { tab: state.tab, region: state.selected, tripId: state.tripId, placeId: state.placeId, sido: state.sido, city: state.city }; }
+  function listScreen(tab) { return { tab: tab, region: null, tripId: '', placeId: '', sido: '', city: null }; }
   function sameScreen(a, b) { return a.region === b.region && a.tripId === b.tripId && a.placeId === b.placeId && a.sido === b.sido; }
 
   /** 화면이 가리키는 여행이나 장소가 아직 있는가(다른 기기에서 지웠을 수 있다) */
@@ -1225,7 +1325,7 @@
     syncHighlight();
     $('layout').dataset.screen = state.tab;
     markPressed('tab', state.tab);
-    if (map) map.invalidateSize();
+    if (map) { renderLegend(); map.invalidateSize(); }
     if (map && (state.mode === 'world' || labelSido !== state.sido)) renderMarks(); // 보고 있는 상세의 도시, 고르고 있는 시·도의 이름표
     renderPanel();
     $('panel').scrollTop = 0;
@@ -1240,7 +1340,7 @@
 
   function showScreen(screen, moveMap) {
     cancelTap();
-    Object.assign(state, { tab: screen.tab, selected: screen.region, tripId: screen.tripId, placeId: screen.placeId, sido: screen.sido });
+    Object.assign(state, { tab: screen.tab, selected: screen.region, tripId: screen.tripId, placeId: screen.placeId, sido: screen.sido, city: screen.city || null });
     matchMode();
     showView();
     if (moveMap) focusMap();
@@ -1264,7 +1364,7 @@
     const here = currentScreen();
     const at = state.trail.findIndex((past) => sameScreen(past, screen));
     let next = screen;
-    if (at >= 0) next = state.trail.splice(at)[0];
+    if (at >= 0) next = Object.assign({}, state.trail.splice(at)[0], { city: screen.city });
     else {
       // 다른 시·도로 옮기면 거쳐 온 시·도 화면은 이력에서 뺀다(뒤로 가기가 시·도를 차례로 되짚지 않게)
       if (screen.sido) while (state.trail.length && state.trail[state.trail.length - 1].sido) state.trail.pop();
@@ -1281,7 +1381,7 @@
     const back = state.trail[state.trail.length - 1] || listScreen(state.tab);
     const name = back.tripId ? tripTitle(state.agg.tripById.get(back.tripId))
       : back.placeId ? state.agg.placeById.get(back.placeId).name
-      : back.region ? back.region.name
+      : back.region ? back.region.name + (back.city ? ' ' + back.city.name : '')
       : back.sido ? back.sido
       : { map: '전체 목록', trips: '여행 목록', places: '장소 목록' }[back.tab];
     return '← ' + name;
@@ -1299,10 +1399,10 @@
     showScreen(listScreen(tab), true);
   }
 
-  /** 지역 상세를 연다. 세계 지도의 대한민국은 상세 대신 국내 지도로 넘어간다. */
-  function selectRegion(region, moveMap) {
+  /** 지역 상세를 연다. city 를 주면 그 나라에서 고른 도시로 둔다. 세계 지도의 대한민국은 상세 대신 국내 지도로 넘어간다. */
+  function selectRegion(region, moveMap, city) {
     if (isHomeCountry(region)) { setTab('map'); setMode('kr'); return; }
-    openScreen(Object.assign(listScreen('map'), { region: region }), moveMap);
+    openScreen(Object.assign(listScreen('map'), { region: region, city: city || null }), moveMap);
   }
 
   /** 시·도의 시·군을 고르는 화면을 연다. 지도는 그 시·도로 확대된다. */
@@ -1344,25 +1444,86 @@
 
   function onShapeClick(region, event) {
     seenClick = event.originalEvent || event;
-    if (byFinger(event)) queueTap(region); else selectRegion(region, false);
+    pressTarget(targetAt(event.containerPoint, region, byFinger(event)), byFinger(event));
   }
 
-  /** 도형이 없는 곳(바다)을 눌렀을 때. 손가락이면 가까운 지역을 찾아 준다 — 괌이나 작은 섬은 정확히 누르기 어렵다. */
+  /** 도형이 없는 곳(바다)을 눌렀을 때 */
   function onMapClick(event) {
-    if ((event.originalEvent || event) === seenClick || !byFinger(event)) return;
-    queueTap(nearestRegion(event.containerPoint, TAP_NEAR_PX));
+    if ((event.originalEvent || event) === seenClick) return;
+    pressTarget(targetAt(event.containerPoint, null, byFinger(event)), byFinger(event));
+  }
+
+  /** 누른 것을 고른다. 손가락 누름은 두 번 톡일 수 있어 기다린다. target 이 null 이면 고를 것이 없는 곳이다. */
+  function pressTarget(target, finger) {
+    if (finger) queueTap(target ? target.region : null, target ? target.city : null);
+    else if (target) pickOnMap(target.region, target.city);
+  }
+
+  /** 지도에서 고른다. 도시가 아직 나오지 않는 줌(세계 전체 보기)에서 나라를 골랐으면 그 나라로 확대하고, 그 밖에는 지도를 움직이지 않는다. */
+  function pickOnMap(region, city) {
+    selectRegion(region, state.mode === 'world' && !city && map.getZoom() - wholeZoom < CITY_LABEL_ZOOM, city);
+  }
+
+  /**
+   * 화면의 한 점(누른 곳, 마우스가 있는 곳)이 가리키는 것 { region, city }. 도시가 아니면 city 는 null, 아무것도 없으면 null.
+   * region 은 그 자리의 도형(바다면 null). 바다에서는 바닷가나 작은 섬의 도시를 찾고,
+   * 손가락이면 가까운 지역도 찾아 준다 — 괌이나 작은 섬은 정확히 누르기 어렵다. 다른 나라의 땅이 도시보다 가까우면 그 나라다.
+   */
+  function targetAt(point, region, finger) {
+    const hit = cityAt(point, region, finger);
+    const found = hit && { region: hit.city.region, city: hit.city.whole ? null : hit.city };
+    if (region) return found || { region: region, city: null };
+    const near = found || finger ? nearestOf(point, TAP_NEAR_PX) : null;
+    if (!near || !found) return found || near && { region: near.region, city: null };
+    // 이름을 눌렀으면 이름이 먼저다. 다만 이름에 덮인 아주 작은 나라 바로 옆이면 그 나라를 고를 수 있게 한다.
+    const closer = hit.onName ? shortSidePx(near.region) < TINY_PX && near.dist < CITY_LABEL_GAP : near.dist < hit.dist;
+    return near.region !== hit.city.region && closer ? { region: near.region, city: null } : found;
+  }
+
+  /**
+   * 화면의 한 점에 있는, 점이나 이름이 보이는 도시 { city, dist, onName }. 없으면 null. region 은 그 자리의 도형(바다면 null).
+   * 점 위 → 이름 글자 → 가까운 점 순으로 찾는다. 다른 나라의 도형 위라면 점과 이름 글자만 치고, 그 나라가 작으면 그 나라를 고를 수 있게
+   * 도시를 찾지 않는다(홍콩을 눌렀는데 선전이 골라지지 않게). 대한민국은 언제나 국내 지도로 간다.
+   * 이름표를 띄우지 않는 줌(세계 전체 보기)에서는 점이 나라를 덮고 있어, 도시가 아니라 나라를 고른다.
+   */
+  function cityAt(point, region, finger) {
+    if (state.mode !== 'world' || !point || (region && isHomeCountry(region))) return null;
+    const side = region ? shortSidePx(region) : Infinity;
+    const ours = (city) => !region || city.region === region;
+    const limit = finger ? CITY_HIT_PX.finger : CITY_HIT_PX.mouse;
+    let on = null, near = null; // 점 위에 있는 도시, 점에서 가까운 도시
+    shownDots.forEach((radius, city) => {
+      if (!namesCity(city) || (!ours(city) && side < TINY_PX)) return;
+      const p = map.latLngToContainerPoint(city.pos);
+      const hit = { city: city, dist: Math.hypot(p.x - point.x, p.y - point.y), onName: false };
+      if (hit.dist <= radius && (!on || hit.dist < on.dist)) on = hit;
+      if (ours(city) && hit.dist <= limit && (!near || hit.dist < near.dist)) near = hit;
+    });
+    if (on) return on;
+    const named = labelAt(point);
+    if (named && (ours(named) || side >= BIG_ENOUGH_PX)) return { city: named, dist: 0, onName: true };
+    return near;
+  }
+
+  /** 화면의 한 점에 이름이 놓여 있는 도시. 없으면 null. 이름표의 상자는 지도 전체의 좌표라 눌린 곳을 그 좌표로 바꿔 견준다. */
+  function labelAt(point) {
+    const p = map.project(map.containerPointToLatLng([point.x, point.y]), map.getZoom());
+    const label = Array.from(shownLabels.values()).find(({ marker, box, city }) => city
+      && p.x >= box.x1 && p.x <= box.x2 && p.y >= box.y1 && p.y <= box.y2
+      && !marker.getElement().classList.contains('is-dim')); // 마우스가 올라간 나라의 이름에 가려 흐려진 것은 뺀다
+    return label ? label.city : null;
   }
 
   /**
    * 손가락 누름은 잠깐 기다렸다가 처리한다. 그 사이 한 번 더 누르면 두 번 톡(지도 확대)이므로 둘 다 버린다.
    * 두 손가락을 댔거나 누른 채 끌었던 누름도 버린다. region 이 null 이면 가까운 지역이 없는 빈 곳이다.
    */
-  function queueTap(region) {
+  function queueTap(region, city) {
     const again = tapTimer !== null || Date.now() - lastTapAt < TAP_WAIT_MS;
     cancelTap();
     lastTapAt = Date.now();
     if (again || pointer.multi || pointer.moved || !region) return;
-    tapTimer = setTimeout(() => { tapTimer = null; tapRegion(region); }, TAP_WAIT_MS);
+    tapTimer = setTimeout(() => { tapTimer = null; tapRegion(region, city); }, TAP_WAIT_MS);
   }
 
   function cancelTap() {
@@ -1370,10 +1531,10 @@
     tapTimer = null;
   }
 
-  /** 손가락으로 누른 지역을 고른다. 국내의 작은 시·군은 그 시·도부터 연다. */
-  function tapRegion(region) {
+  /** 손가락으로 누른 지역(해외면 도시까지)을 고른다. 국내의 작은 시·군은 그 시·도부터 연다. */
+  function tapRegion(region, city) {
     if (region.scope !== state.mode || isDialogOpen()) return; // 기다리는 사이 화면이 바뀌었다
-    if (needsSido(region)) openSido(region.sido); else selectRegion(region, false);
+    if (needsSido(region)) openSido(region.sido); else pickOnMap(region, city);
   }
 
   /** 지금 지도가 확대돼 있는 시·도: 시·도 화면이거나, 시·도 화면에서 고른 지역 상세를 보고 있을 때. */
@@ -1402,8 +1563,8 @@
     return Math.hypot(p.x - a.x - t * dx, p.y - a.y - t * dy);
   }
 
-  /** 화면의 점 point 에서 limit 픽셀 안에 있는 가장 가까운 지역. 없으면 null. */
-  function nearestRegion(point, limit) {
+  /** 화면의 점 point 에서 limit 픽셀 안에 있는 가장 가까운 지역과 그 거리 { region, dist }. 없으면 null. */
+  function nearestOf(point, limit) {
     const here = map.containerPointToLatLng(point);
     const far = map.containerPointToLatLng([point.x + limit, point.y + limit]);
     const dLat = Math.abs(here.lat - far.lat), dLng = Math.abs(here.lng - far.lng);
@@ -1418,8 +1579,10 @@
       }
       if (dist < bestDist) { best = region; bestDist = dist; }
     }));
-    return bestDist <= limit ? best : null;
+    return bestDist <= limit ? { region: best, dist: bestDist } : null;
   }
+
+  function nearestRegion(point, limit) { const near = nearestOf(point, limit); return near ? near.region : null; }
 
   /* ---------- hover: 도형 강조 + 글자 이름표 + 한 줄 요약(마우스로만. 손가락으로 누를 때는 쓰지 않는다) ---------- */
 
@@ -1452,14 +1615,41 @@
 
   function hoverPillText(region) {
     const summary = summaryOf(region);
-    const parts = [region.name];
-    if (isHomeCountry(region)) {
-      parts.push(summary ? summary.visitedText : '누르면 국내 지도로');
-    } else if (summary) {
-      parts.push(summary.tripCount ? '여행 ' + summary.tripCount + '회' : '장소 ' + summary.placeCount + '곳');
-    }
-    if (summary) parts.push(summary.avg === null ? '별점 없음' : '평균 ' + fmtRating(summary.avg));
-    return parts.join(' · ');
+    if (!isHomeCountry(region)) return pillText(region.name, summary);
+    return summary ? pillText(region.name + ' · ' + summary.visitedText, Object.assign({}, summary, { tripCount: 0, placeCount: 0 })) : region.name + ' · 누르면 국내 지도로';
+  }
+
+  /** 이름과 요약(지역이나 도시의 집계. 기록이 없으면 null)을 한 줄로 */
+  function pillText(name, summary) {
+    if (!summary) return name;
+    const count = summary.tripCount ? '여행 ' + summary.tripCount + '회' : summary.placeCount ? '장소 ' + summary.placeCount + '곳' : '';
+    return [name, count, summary.avg === null ? '별점 없음' : '평균 ' + fmtRating(summary.avg)].filter(Boolean).join(' · ');
+  }
+
+  /** 도시의 집계. 기록이 없으면 null. */
+  function summaryOfCity(city) {
+    const entry = summaryOf(city.region);
+    return (entry && entry.cities.find((record) => record.listed === city)) || null;
+  }
+
+  /** 마우스가 도시의 점이나 이름 위에 오면 한 줄 요약에 그 도시를 적고 손가락 모양으로 바꿔, 누를 수 있다는 것을 알린다. */
+  function onMapMove(event) {
+    if (state.mode !== 'world' || !canHover()) return;
+    const target = targetAt(event.containerPoint, state.hover, false);
+    const city = target ? target.city : null;
+    if (city === hoverCity) return;
+    if (!city) { dropHoverCity(); return; }
+    hoverCity = city;
+    $('map').classList.toggle('is-on-city', true);
+    $('hover-pill').textContent = pillText(stopName({ region: city.region, city: city.name }), summaryOfCity(city));
+    $('hover-pill').hidden = false;
+  }
+
+  /** 도시에서 벗어나면 한 줄 요약을 마우스가 있는 지역의 것으로 되돌린다. */
+  function dropHoverCity() {
+    if (!hoverCity) return;
+    hideHoverPill();
+    if (state.hover) showHoverPill(state.hover);
   }
 
   function showHoverPill(region) {
@@ -1467,7 +1657,11 @@
     $('hover-pill').hidden = false;
   }
 
-  function hideHoverPill() { $('hover-pill').hidden = true; }
+  function hideHoverPill() {
+    hoverCity = null;
+    $('map').classList.toggle('is-on-city', false);
+    $('hover-pill').hidden = true;
+  }
 
   /* ---------- 이름표 ---------- */
 
@@ -1497,9 +1691,13 @@
     return [at('', true), at('above', true), at('below', true), at('', false)];
   }
 
-  /** 독도 이름표: 언제나 띄우고, 섬을 가리지 않게 아래나 위의 바다에 놓는다. */
+  /** 독도 이름표: 언제나 띄우고, 섬을 가리지 않게 지금 그려진 섬의 아래 끝이나 위 끝 너머 바다에 놓는다. */
   function specialLabels() {
-    return specials().map((r) => ({ key: r.key, text: r.label, spots: ['below', 'above'].map((side) => ({ pos: r.center, region: null, side: side, avoidDots: false })) }));
+    return specials().map((r) => {
+      const [[south], [north]] = boundsOf(r.parts);
+      const at = (side, lat) => ({ pos: [lat, r.center[1]], region: null, side: side, avoidDots: false });
+      return { key: r.key, text: r.label, spots: [at('below', south), at('above', north)] };
+    });
   }
 
   /** 지금 줌·모드에서 보여 줄 이름표 후보. 앞에 있을수록 먼저 자리를 잡는다. */
@@ -1511,67 +1709,177 @@
     // 세계는 다녀온 나라만. 작은 줌의 시·도 화면은 그 시·도의 시·군 이름을 놓고, 남는 자리에 다른 시·도 이름을 놓는다.
     const shown = low ? list.filter(picking) : state.mode === 'kr' ? list : list.filter(summaryOf);
     const rank = (r) => (picking(r) ? 2e9 : 0) + (summaryOf(r) ? 1e9 : 0) + r.area; // 고르는 시·도 먼저, 다녀온 곳, 넓은 곳
-    return shown.sort((a, b) => rank(b) - rank(a)).map((r) => ({ key: r.key, text: r.label, spots: regionLabelSpots(r) }))
+    return shown.sort((a, b) => rank(b) - rank(a)).map(regionLabel)
       .concat(low ? sidoLabels.filter((cand) => cand.text !== state.sido) : [])
       .concat(state.mode === 'kr' ? specialLabels() : [])
-      .concat(cityLabelCandidates());
+      .concat(cityLabelCandidates(), majorCandidates())
+      .sort((a, b) => (a.turn || 0) - (b.turn || 0));
   }
 
-  /** 지도에 점으로 찍을 도시들: 여행이나 장소에 쓰였고 목록에 있는 것(세계 지도에서만) */
+  // 이름표가 자리를 잡는 차례(turn). 적지 않은 것(지역 이름)은 0 이다.
+  // 나라의 상세를 보는 동안에는 그 나라의 이름(이미 패널에 크게 있다)보다 그 나라의 도시들이 먼저다.
+  const LABEL_TURN = { picked: -3, keep: -2, own: -1, visited: 1, major: 2, open: 3 };
+
+  /** 지역 이름표의 후보. 자기 도시가 없는 나라(홍콩)는 이름을 눌러도 그 나라가 열리게 도시처럼 다룬다. */
+  function regionLabel(r) {
+    const open = r.scope === 'world' && r === state.selected;
+    return {
+      key: r.key, text: r.label, turn: open ? LABEL_TURN.open : 0, target: lacksCities(r) ? wholeSpot(r) : null,
+      spots: regionLabelSpots(r).filter((spot) => spot.avoidDots || !open),
+    };
+  }
+
+  /** 다녀온 도시들과 지금 고른 도시(세계 지도에서만). 여행이나 장소에 쓰였고 목록에 있는 것만. 언제나 점을 찍는다. */
   function dottedCities() {
     if (state.mode !== 'world') return [];
-    return [].concat(...state.agg.world.map((entry) => entry.cities.filter((city) => city.listed)));
+    const list = [].concat(...state.agg.world.map((entry) => entry.cities.filter((city) => city.listed)));
+    const picked = state.city && !list.some((city) => city.listed === state.city);
+    return picked ? list.concat({ name: state.city.name, listed: state.city, isNew: true }) : list;
   }
 
   /**
-   * 도시 이름표 후보: 나라 이름표보다 뒤에, 보고 있는 상세의 도시부터. 점 옆의 네 자리를 차례로 시도한다.
-   * 세계 전체 보기에서는 띄우지 않는다. 조금만 확대된 상태(넓은 나라, 멀리 떨어진 두 나라)에서는 보고 있는 상세의 도시만 띄운다.
+   * 지금 줌에서 이름표를 띄우는 도시인가. 세계 전체 보기에서는 띄우지 않는다.
+   * 조금만 확대된 상태(넓은 나라, 멀리 떨어진 두 나라)에서는 보고 있는 나라의 도시와 보고 있는 상세의 도시만.
    */
-  function cityLabelCandidates() {
+  function namesCity(city) {
     const zoomed = map.getZoom() - wholeZoom;
+    return zoomed >= CITY_LABEL_ZOOM || (zoomed > 0 && (city.region === state.selected || screenCities().includes(city)));
+  }
+
+  /** 도시 이름표의 자리: 점 옆의 네 곳 */
+  function citySides(city) {
+    return Object.keys(CITY_LABEL_SIDES).map((side) => ({ pos: city.pos, region: city.region, side: side, avoidDots: true }));
+  }
+
+  /** 가장 중요한 도시인가. 보고 있는 나라의 이런 도시는 다른 도시의 이름에 밀려나지 않는다. */
+  function keeps(city) { return majors.some((major) => major.city === city && major.rank <= MAJOR_KEEP_RANK); }
+
+  /** 다녀온 도시의 이름표 후보: 보고 있는 상세의 도시부터. 고른 도시는 언제나 맨 먼저. */
+  function cityLabelCandidates() {
     const on = new Set(screenCities());
-    return dottedCities().filter((city) => zoomed >= CITY_LABEL_ZOOM || (zoomed > 0 && on.has(city.listed)))
+    return dottedCities().filter((city) => city.listed === state.city || namesCity(city.listed))
       .sort((a, b) => on.has(b.listed) - on.has(a.listed))
       .map((city) => ({
-        key: 'city|' + city.listed.id, text: city.name,
-        spots: Object.keys(CITY_LABEL_SIDES).map((side) => ({ pos: city.listed.pos, region: city.listed.region, side: side, avoidDots: true })),
+        key: 'city|' + city.listed.id, text: city.name, city: city.listed, target: city.listed, first: city.listed === state.city, spots: citySides(city.listed),
+        turn: city.listed === state.city ? LABEL_TURN.picked : city.listed.region !== state.selected ? LABEL_TURN.visited : keeps(city.listed) ? LABEL_TURN.keep : LABEL_TURN.own,
       }));
   }
 
-  /** 도시 점을 다시 찍는다. 보고 있는 상세의 도시는 크게, 다른 점 위에 둔다. */
+  /** 가 보지 않은 주요 도시 후보: 화면 안의 것만, 보고 있는 나라부터 중요한 순. 자리가 있을 때만 점과 이름표를 함께 놓는다(renderLabels). */
+  function majorCandidates() {
+    if (state.mode !== 'world' || !mapReady()) return [];
+    const zoom = map.getZoom(), size = map.getSize();
+    const limit = MAJOR_RANK_AT.find(([from]) => zoom >= from)[1];
+    const own = (city) => city.region === state.selected;
+    const limitOf = (city) => (own(city) ? limit + MAJOR_RANK_BONUS : state.selected ? Math.max(0, limit - MAJOR_RANK_BONUS) : limit);
+    const inView = (city) => {
+      const p = map.latLngToContainerPoint(city.pos);
+      return p.x >= -MAJOR_MARGIN_PX && p.y >= -MAJOR_MARGIN_PX && p.x <= size.x + MAJOR_MARGIN_PX && p.y <= size.y + MAJOR_MARGIN_PX;
+    };
+    const named = (city) => city.whole && summaryOf(city.region); // 기록이 있는 나라는 이미 나라 이름표가 있다
+    return majors.filter(({ city, rank }) => rank <= limitOf(city) && namesCity(city) && !shownDots.has(city) && !named(city) && inView(city))
+      .sort((a, b) => own(b.city) - own(a.city))
+      .map(({ city, rank }) => ({
+        key: 'city|' + city.id, text: city.name, city: city, target: city, major: true, rank: rank, spots: citySides(city),
+        turn: own(city) && rank <= MAJOR_KEEP_RANK ? LABEL_TURN.keep : LABEL_TURN.major,
+      }));
+  }
+
+  function labelPx(cand) { return cand.major ? MAJOR_LABEL_PX : LABEL_PX; }
+
+  /**
+   * 도시 이름표의 자리를, 뒤에 올 주요 도시(rest)의 점을 덜 가리는 순으로 다시 늘어놓는다(중요한 도시를 가릴수록 뒤로).
+   * 그러지 않으면 폰에서 오사카의 이름이 도쿄나 후쿠오카의 자리를 차지한다. 고른 도시는 화면 밖으로 나가는 자리도 뒤로 미룬다.
+   * wanted 는 아직 이름을 놓지 않은, 보고 있는 나라의 다녀온 도시들에 남은 자리 { box, cost }다. 남은 자리가 적을수록 막지 않는다.
+   */
+  function clearSides(cand, rest, wanted) {
+    const cost = (spot) => {
+      const box = labelBox(spot.pos, cand.text, labelPx(cand), spot.side);
+      return sum(rest.filter((other) => boxesOverlap(other.dot, box)), (other) => 0.5 ** other.rank)
+        + sum(wanted.filter((other) => boxesOverlap(other.box, box)), (other) => other.cost) + (cand.first && !insideMap(box) ? 4 : 0);
+    };
+    return cand.spots.map((spot) => ({ spot: spot, cost: cost(spot) })).sort((a, b) => a.cost - b.cost).map((item) => item.spot);
+  }
+
+  /** 이름표의 상자가 지도 화면 안에 다 들어오는가 */
+  function insideMap(box) {
+    const size = map.getSize(), corner = map.project(map.containerPointToLatLng([0, 0]), map.getZoom());
+    return box.x1 >= corner.x && box.y1 >= corner.y && box.x2 <= corner.x + size.x && box.y2 <= corner.y + size.y;
+  }
+
+  function addDot(city, className, px, above) {
+    const icon = L.divIcon({ className: className, iconSize: [px, px] });
+    L.marker(city.pos, { icon: icon, pane: 'cities', interactive: false, keyboard: false, zIndexOffset: above }).addTo(cityLayer);
+    shownDots.set(city, px / 2);
+  }
+
+  /** 다녀온 도시와 고른 도시의 점을 다시 찍는다. 보고 있는 상세의 도시(도시를 골랐으면 그 도시만)는 크게, 다른 점 위에 둔다. */
   function renderCityDots() {
-    const on = new Set(screenCities());
+    const on = new Set(focusCities());
     cityLayer.clearLayers();
-    dottedCities().forEach(({ listed: city }) => {
+    shownDots = new Map();
+    dottedCities().forEach(({ listed: city, isNew }) => {
       const big = on.has(city);
-      const px = big ? CITY_DOT_PX.on : CITY_DOT_PX.normal;
-      const icon = L.divIcon({ className: 'city-dot' + (big ? ' is-on' : ''), iconSize: [px, px] });
-      L.marker(city.pos, { icon: icon, pane: 'cities', interactive: false, keyboard: false, zIndexOffset: big ? 1000 : 0 }).addTo(cityLayer);
+      addDot(city, 'city-dot' + (big ? ' is-on' : '') + (isNew ? ' is-new' : ''), big ? CITY_DOT_PX.on : CITY_DOT_PX.normal, big ? 1000 : 0);
     });
   }
 
-  function renderMarks() { renderCityDots(); renderLabels(); }
+  /** 지금 화면의 위치를 견주는 값. 지도를 옮겼는지 알아낸다. */
+  function viewSpot() {
+    const p = map.latLngToContainerPoint([0, 0]);
+    return [map.getZoom(), Math.round(p.x), Math.round(p.y)].join();
+  }
 
-  /** 후보를 차례로 놓되, 이미 놓인 이름표나 도시 점과 겹치면 다음 자리를 시도하고 없으면 숨긴다. */
+  function renderMarks() {
+    markedView = mapReady() ? viewSpot() : '';
+    renderCityDots();
+    renderLabels();
+  }
+
+  /**
+   * 후보를 차례로 놓되, 이미 놓인 이름표나 도시 점과 겹치면 다음 자리를 시도하고 없으면 숨긴다.
+   * 주요 도시는 점까지 자리가 있어야 하고, 이름표를 놓을 때 점도 함께 찍는다(이름 없는 점이 남지 않게).
+   * 고른 도시의 이름은 자리가 없어도 놓는다(맨 먼저 놓으므로 다른 이름표와 겹치지는 않고, 이웃 도시의 점을 덮을 수는 있다).
+   */
   function renderLabels() {
     labelLayer.clearLayers();
     hoverMarker = null;
     shownLabels = new Map();
     labelSido = state.sido;
     const taken = [];
-    const dots = dottedCities().map((city) => {
-      const p = map.project(city.listed.pos, map.getZoom());
-      return boxAround(p.x, p.y, CITY_DOT_PX.on, CITY_DOT_PX.on);
-    });
-    labelCandidates().forEach((cand) => {
-      for (const spot of cand.spots) {
-        const box = labelBox(spot.pos, cand.text, LABEL_PX, spot.side);
-        const hits = (other) => boxesOverlap(other, box);
-        if (taken.some(hits) || (spot.avoidDots && dots.some(hits))) continue;
-        taken.push(box);
-        shownLabels.set(cand.key, { marker: addLabel(spot.pos, cand.text, spot.region, spot.side ? 'map-label--' + spot.side : ''), box: box });
-        break;
+    let majorCount = 0;
+    const around = (pos, px) => { const p = map.project(pos, map.getZoom()); return boxAround(p.x, p.y, px, px); };
+    const dots = dottedCities().map((city) => around(city.listed.pos, CITY_DOT_PX.on));
+    const cands = labelCandidates();
+    const waiting = cands.filter((cand) => cand.major); // 아직 자리를 정하지 않은 주요 도시들
+    waiting.forEach((cand) => { cand.dot = around(cand.city.pos, MAJOR_DOT_PX); });
+    const hitsAny = (list, box) => list.some((other) => boxesOverlap(other, box));
+    // 고른 도시의 점 바로 옆에 다른 도시의 이름이 붙으면 그 점의 이름으로 읽힌다. 점이 겹친 도시의 이름은 숨기고, 다른 이름은 떨어뜨린다.
+    const pickedDot = state.city ? around(state.city.pos, CITY_DOT_PX.on) : null;
+    const pickedArea = state.city ? around(state.city.pos, PICKED_CLEAR_PX) : null;
+    let ownNames = cands.filter((cand) => cand.city && !cand.major && !cand.first && cand.city.region === state.selected); // 아직 놓지 않은 것
+    const boxesOf = (cand) => cand.spots.map((spot) => labelBox(spot.pos, cand.text, labelPx(cand), spot.side));
+    const place = (cand, spot, box) => {
+      taken.push(box);
+      const look = [spot.side && 'map-label--' + spot.side, cand.major && 'map-label--major', cand.first && 'map-label--picked'].filter(Boolean).join(' ');
+      shownLabels.set(cand.key, { marker: addLabel(spot.pos, cand.text, spot.region, look), box: box, city: cand.target || null });
+      if (cand.major) { majorCount += 1; dots.push(cand.dot); addDot(cand.city, 'major-dot', MAJOR_DOT_PX, -1000); }
+    };
+    cands.forEach((cand) => {
+      if (cand.major) {
+        waiting.splice(waiting.indexOf(cand), 1);
+        if ((state.selected && majorCount >= MAJOR_MAX) || hitsAny(taken, cand.dot) || hitsAny(dots, cand.dot)) return;
       }
+      ownNames = ownNames.filter((other) => other !== cand);
+      const blocked = dots.concat(cand.dot || []);
+      const wanted = [].concat(...ownNames.map((other) => boxesOf(other).filter((box) => !hitsAny(taken, box) && !hitsAny(blocked, box))
+        .map((box, i, free) => ({ box: box, cost: 0.5 / free.length }))));
+      const beside = pickedDot && cand.city && !cand.first; // 고른 도시가 있을 때의 다른 도시
+      if (beside && boxesOverlap(pickedDot, around(cand.city.pos, CITY_DOT_PX.normal))) return;
+      const spots = (cand.city ? clearSides(cand, waiting, wanted) : cand.spots).map((spot) => ({ spot: spot, box: labelBox(spot.pos, cand.text, labelPx(cand), spot.side) }));
+      const free = spots.find(({ spot, box }) => !hitsAny(taken, box) && !(spot.avoidDots && hitsAny(dots, box)) && !(beside && boxesOverlap(pickedArea, box)));
+      const best = free || (cand.first ? spots[0] : null);
+      if (best) place(cand, best.spot, best.box);
     });
     if (state.hover) showHoverLabel(state.hover);
   }
@@ -1709,11 +2017,11 @@
 
   function renderSearchResults() { fillSearchResults($('search-results'), $('search-input').value, pickSearchResult, '찾는 지역이 없습니다.'); }
 
-  /** 도시를 고르면 그 나라의 지역 상세를 연다. */
-  function pickSearchResult(region) {
+  /** 도시를 고르면 그 나라의 지역 상세를 그 도시를 고른 채로 연다. */
+  function pickSearchResult(region, city) {
     $('search-input').value = '';
     $('search-input').blur();
-    selectRegion(region, true);
+    selectRegion(region, true, city);
   }
 
   /* ---------- 다녀온 지역 목록 ---------- */
@@ -1741,11 +2049,17 @@
     return entries.filter((e) => e.region);
   }
 
-  /** 다녀온 도시 한 줄(다녀온 나라 목록과 지역 상세가 같이 쓴다) */
+  /** 다녀온 도시 한 줄(다녀온 나라 목록과 지역 상세가 같이 쓴다). 누르면 그 도시를 고른다. 목록에 없는 도시는 글자만 둔다. */
   function cityRow(city) {
     const row = h('li', 'city');
+    const line = h(city.listed ? 'button' : 'span', 'city__line' + (city.listed ? ' city__btn' : ''));
     const facts = [metaLine(city), city.avg === null ? '' : '평균 ' + fmtRating(city.avg)].filter(Boolean).join(' · ');
-    row.append(h('span', 'city__name', city.name), h('span', 'city__meta', facts));
+    line.append(h('span', 'city__name', city.name), h('span', 'city__meta', facts));
+    if (city.listed) {
+      line.type = 'button';
+      line.addEventListener('click', () => selectRegion(city.listed.region, true, city.listed));
+    }
+    row.append(line);
     return row;
   }
 
@@ -1802,10 +2116,11 @@
   function renderSido() {
     const list = sidos.get(state.sido).slice().sort((a, b) => a.label.localeCompare(b.label, 'ko'));
     const all = list.concat(specials().filter((region) => region.sido === state.sido));
-    const visited = all.filter(summaryOf).length;
+    const visited = list.filter(summaryOf).length; // 독도는 시·군 수에 세지 않고 뒤에 따로 적는다
+    const marks = (visited ? [visited + '곳'] : []).concat(all.filter((region) => region.special && summaryOf(region)).map((region) => region.label));
     $('sido-back').textContent = backLabel();
     $('sido-title').textContent = state.sido + ' 시·군 ' + list.length + '곳';
-    $('sido-summary').textContent = '지도에서 누르거나 아래에서 골라 주세요.' + (visited ? ' ✓ 표시는 다녀온 곳입니다(' + visited + '곳).' : '');
+    $('sido-summary').textContent = '지도에서 누르거나 아래에서 골라 주세요.' + (marks.length ? ' ✓ 표시는 다녀온 곳입니다(' + marks.join(' · ') + ').' : '');
     $('sido-list').replaceChildren(...all.map(sidoButton));
   }
 
@@ -1824,7 +2139,8 @@
     if (visit) head.append(ratingNode(visit.rating));
     const placeCount = visit ? 0 : placesOf(trip).length;
     btn.append(head, h('span', 'trip__meta', fmtPeriod(trip.startDate, trip.endDate, !visit) + (placeCount ? ' · 장소 ' + placeCount + '곳' : '')));
-    if (!visit) btn.append(h('span', 'trip__meta', trip.regions.map(stopName).join(' · ')));
+    const names = trip.regions.map(stopName).join(' · ');
+    if (!visit && names !== tripTitle(trip)) btn.append(h('span', 'trip__meta', names)); // 제목을 비운 한 곳짜리 여행은 제목이 곧 지역 이름이다
     btn.addEventListener('click', () => openTrip(trip));
     li.append(btn);
     return li;
@@ -1859,7 +2175,7 @@
 
   /* ---------- 장소 한 줄 (장소 탭 · 지역 상세 · 여행 상세가 같이 쓴다) ---------- */
 
-  /** hide 는 그 화면에서 이미 보이는 것: 지역 상세면 'region'(도시만 보여 준다), 여행 상세면 'trip'(날짜를 뺀다) */
+  /** hide 는 그 화면에서 이미 보이는 것: 지역 상세면 'region'(도시만 보여 준다), 도시를 고른 지역 상세면 'city'(지역을 뺀다), 여행 상세면 'trip'(날짜를 뺀다) */
   function placeRow(place, hide) {
     const li = h('li', 'place');
     const btn = h('button', 'place__btn');
@@ -1870,7 +2186,7 @@
     name.append(h('span', 'place__title', place.name));
     if (place.liked) name.append(heartNode('좋았던 곳'));
     head.append(name, ratingNode(place.rating));
-    btn.append(head, h('span', 'place__meta', [KIND_LABEL[place.kind], hide === 'region' ? place.city : stopName(place)].filter(Boolean).join(' · ')));
+    btn.append(head, h('span', 'place__meta', [KIND_LABEL[place.kind], hide === 'city' ? '' : hide === 'region' ? place.city : stopName(place)].filter(Boolean).join(' · ')));
     if (trip) btn.append(h('span', 'place__meta', fmtPeriod(trip.startDate, trip.endDate, false)));
     btn.addEventListener('click', () => openPlace(place));
     li.append(btn);
@@ -1960,10 +2276,27 @@
     } else {
       summary.textContent = '아직 기록이 없습니다.';
     }
-    $('region-cities-box').hidden = !entry || !entry.cities.length;
-    fillList('region-cities', 'region-city-count', entry ? entry.cities.map(cityRow) : [], '');
-    fillList('region-trips', 'region-trip-count', entry ? entry.visits.map((visit) => tripRow(visit.trip, visit)) : [], '이 지역에 다녀온 여행을 남겨 보세요.');
-    fillList('place-list', 'place-count', entry ? entry.places.map((place) => placeRow(place, 'region')) : [], '식당·카페·숙소 같은 장소를 남겨 보세요.');
+    // 도시를 골랐으면 그 도시의 여행과 장소만 보여 준다. 나라만 적은 기록은 나라 전체에서 본다.
+    const city = state.city;
+    const shown = city ? summaryOfCity(city) : entry;
+    renderPickedCity(city, shown);
+    $('region-cities-box').hidden = !!city || !entry || !entry.cities.length;
+    fillList('region-cities', 'region-city-count', entry && !city ? entry.cities.map(cityRow) : [], '');
+    fillList('region-trips', 'region-trip-count', shown ? shown.visits.map((visit) => tripRow(visit.trip, visit)) : [],
+      (city ? city.name : '이 지역') + '에 다녀온 여행을 남겨 보세요.');
+    fillList('place-list', 'place-count', shown ? shown.places.map((place) => placeRow(place, city ? 'city' : 'region')) : [], '식당·카페·숙소 같은 장소를 남겨 보세요.');
+  }
+
+  /** 고른 도시의 안내와, 아래 목록이 그 도시의 것임을 알리는 제목. 기록 버튼 둘은 그 도시가 채워진 폼을 연다는 것을 글로 알린다. */
+  function renderPickedCity(city, record) {
+    $('region-picked').hidden = !city;
+    $('region-picked-name').textContent = city ? city.name : '';
+    $('region-picked-meta').textContent = !city ? '' : record ? metaLine(record) : '아직 기록이 없습니다.';
+    $('region-picked-clear').textContent = city ? city.region.name + ' 전체 보기' : '';
+    $('region-trips-title').textContent = city ? city.name + ' 여행' : '여행';
+    $('region-places-title').textContent = city ? city.name + ' 장소' : '장소';
+    $('btn-add-region-trip').textContent = city ? '+ ' + city.name + ' 여행 기록' : '+ 이 지역으로 여행 기록';
+    $('btn-add-place').textContent = city ? '+ ' + city.name + ' 장소' : '+ 장소';
   }
 
   /* ---------- 여행 상세 · 장소 상세 ---------- */
@@ -1994,7 +2327,7 @@
     $('trip-title').textContent = tripTitle(trip);
     $('trip-period').textContent = fmtPeriod(trip.startDate, trip.endDate, false);
     renderLike('trip-like', trip, '♥ 좋았던 여행');
-    fillList('trip-regions', 'trip-region-count', trip.regions.map((stop) => linkRow(stopName(stop), ratingNode(stop.rating), '', () => selectRegion(stop.region, true))), '');
+    fillList('trip-regions', 'trip-region-count', trip.regions.map((stop) => linkRow(stopName(stop), ratingNode(stop.rating), '', () => selectRegion(stop.region, true, listedCity(stop)))), '');
     fillList('trip-places', 'trip-place-count', placesOf(trip).map((place) => placeRow(place, 'trip')), '이 여행에서 들른 식당·카페·숙소를 남겨 보세요.');
     renderMemo('trip', trip.memo);
   }
@@ -2006,7 +2339,7 @@
     $('place-name').textContent = place.name;
     $('place-summary').replaceChildren(h('span', '', KIND_LABEL[place.kind]), ratingNode(place.rating));
     renderLike('place-like', place, '♥ 좋았던 곳');
-    $('place-region').replaceChildren(linkRow(stopName(place), null, '', () => selectRegion(place.region, true)));
+    $('place-region').replaceChildren(linkRow(stopName(place), null, '', () => selectRegion(place.region, true, listedCity(place))));
     $('place-trip').replaceChildren(trip
       ? linkRow(tripTitle(trip), null, fmtPeriod(trip.startDate, trip.endDate, false), () => openTrip(trip))
       : h('li', 'empty', '연결된 여행이 없습니다.'));
@@ -2286,8 +2619,8 @@
   // base·version 은 폼을 열 때의 원본과 문서 번호다. 폼이 열려 있는 동안 화면 데이터가 새로 받아져도 바뀌지 않는다.
   const tripForm = { id: '', base: null, version: null, keep: [], rows: [], busy: false };
 
-  /** 새 여행(trip 없음)이나 수정 폼을 연다. preset 을 주면 그 지역이 이미 담겨 있다. */
-  function openTripForm(trip, preset) {
+  /** 새 여행(trip 없음)이나 수정 폼을 연다. preset 을 주면 그 지역(city 도 주면 그 도시까지)이 이미 담겨 있다. */
+  function openTripForm(trip, preset, city) {
     if (!ensureWritable()) return;
     Object.assign(tripForm, {
       id: trip ? trip.id : newId('t'),       // 새 기록의 id 도 여기서 정한다(다시 저장해도 같은 기록)
@@ -2309,7 +2642,7 @@
     showSearchNote('tf', '');
     renderFormSearch();
     if (trip) trip.regions.forEach((stop) => addTripRow(stop.region, stop));
-    else if (preset) addTripRow(preset, null);
+    else if (preset) addTripRow(preset, city ? pickedStop(preset, city) : null);
     renderTripRows();
     setFormBusy('tf', tripForm, false);
     $('dlg-trip').showModal();
@@ -2464,13 +2797,15 @@
   };
 
   /**
-   * 새 장소(place 없음)나 수정 폼을 연다. preset 은 연 자리: { trip }(여행 상세) | { region }(지역 상세) | 없음(장소 탭).
-   * 지역 상세에서 열면 그 지역이 담긴 여행을 앞쪽에 두고, 딱 하나면 미리 고른다.
+   * 새 장소(place 없음)나 수정 폼을 연다. preset 은 연 자리: { trip }(여행 상세) | { region, city }(지역 상세. city 는 고른 도시) | 없음(장소 탭).
+   * 지역 상세에서 열면 그 지역이 담긴 여행을 앞쪽에 두고, 딱 하나면 미리 고른다. 도시를 골랐으면 다른 도시만 다녀온 여행은 치지 않는다.
    */
   function openPlaceForm(place, preset) {
     if (!ensureWritable()) return;
     const from = preset || {};
-    const near = from.region ? state.agg.trips.filter((trip) => trip.regions.some((stop) => stop.region === from.region)) : [];
+    const picked = from.city ? pickedStop(from.region, from.city) : null;
+    const fits = (stop) => stop.region === from.region && (!picked || !stop.city || sameStop(stop, picked));
+    const near = from.region ? state.agg.trips.filter((trip) => trip.regions.some(fits)) : [];
     Object.assign(placeForm, {
       id: place ? place.id : newId('p'),
       base: place ? place.raw : null,
@@ -2478,7 +2813,7 @@
       trips: near.concat(state.agg.trips.filter((trip) => !near.includes(trip))),
       tripTouched: false,
       saved: place ? { tripId: place.tripId, region: place.region, city: place.city, cityId: place.cityId } : null,
-      stop: null,
+      stop: picked,
       region: place ? place.region : from.region || null,
     });
     $('pf-heading').textContent = place ? '장소 수정' : '장소 추가';
@@ -2486,7 +2821,7 @@
     $('pf-kind').value = place ? place.kind : 'restaurant';
     $('pf-trip').replaceChildren(option('', '연결 안 함'),
       ...placeForm.trips.map((trip) => option(trip.id, tripTitle(trip) + ' · ' + fmtPeriod(trip.startDate, trip.endDate, false))));
-    $('pf-city').value = place ? place.city : '';
+    $('pf-city').value = place ? place.city : picked ? picked.city : '';
     $('pf-liked').checked = place ? place.liked : false;
     $('pf-memo').value = place ? place.memo : '';
     $('pf-search').value = '';
@@ -2511,7 +2846,7 @@
 
   /**
    * 여행을 고르거나 연결을 끊는다. 지금 지역은 되도록 그대로 두고, 새 여행에 없는 지역일 때만 다시 고르게 한다
-   * (한 곳뿐인 여행이면 그곳을 고른다). 여행 목록에 없지만 남겨 두는 지역은 선택지 끝에 "(지금 지역)"으로 보인다.
+   * (한 곳뿐인 여행이면 그곳을 고른다). 여행 목록에 없지만 남겨 두는 지역은 선택지 끝에 둔다. 수정할 때는 "(지금 지역)"이라고 적는다.
    */
   function setPlaceTrip(trip) {
     const saved = placeForm.saved && trip && placeForm.saved.tripId === trip.id ? placeForm.saved : null;
@@ -2530,7 +2865,7 @@
       [now, saved].forEach((stop) => { if (stop && !trip.regions.concat(extra).some((other) => sameStop(other, stop))) extra.push(stop); });
       placeForm.stops = trip.regions.concat(extra);
       $('pf-stop').replaceChildren(option('', '지역을 골라 주세요'), ...placeForm.stops.map((stop, i) =>
-        option(String(i), stopName(stop) + (extra.includes(stop) ? ' (지금 지역)' : ''))));
+        option(String(i), stopName(stop) + (placeForm.base && extra.includes(stop) ? ' (지금 지역)' : ''))));
       $('pf-stop').value = now ? String(placeForm.stops.findIndex((stop) => sameStop(stop, now))) : '';
     }
     setPlaceStop(now);
@@ -2693,7 +3028,8 @@
   }
 
   // 기록의 글자가 남아 있을 수 있는 자리: 상세 화면들, 그리고 닫혀 있는 대화상자(마지막으로 열었을 때의 내용)
-  const DETAIL_IDS = ['sido-title', 'sido-summary', 'sido-list', 'region-name', 'region-summary', 'region-cities', 'region-trips', 'place-list',
+  const DETAIL_IDS = ['sido-title', 'sido-summary', 'sido-list', 'region-name', 'region-summary',
+    'region-picked-name', 'region-picked-meta', 'region-picked-clear', 'region-trips-title', 'region-places-title', 'btn-add-region-trip', 'btn-add-place', 'region-cities', 'region-trips', 'place-list',
     'trip-title', 'trip-period', 'trip-regions', 'trip-places', 'trip-memo', 'place-name', 'place-summary', 'place-region', 'place-trip', 'place-memo', 'hover-pill'];
   const DIALOG_IDS = {
     'dlg-trip': ['tf-title', 'tf-memo', 'tf-regions', 'tf-start', 'tf-end'],
@@ -2707,6 +3043,7 @@
     const wipe = (id) => { $(id).replaceChildren(); $(id).value = ''; };
     state.trail = [];
     state.hover = null;
+    hideHoverPill();
     showScreen(listScreen(state.tab), false);
     [renderHome, renderTrips, renderPlaces].forEach((render) => render());
     DETAIL_IDS.forEach(wipe);
@@ -2819,8 +3156,9 @@
     $('sort-select').addEventListener('change', () => { state.sort = $('sort-select').value; renderRegionList(); });
 
     ['sido-back', 'region-back', 'trip-back', 'place-back'].forEach((id) => onClick(id, goBack));
-    onClick('btn-add-region-trip', () => openTripForm(null, state.selected));
-    onClick('btn-add-place', () => openPlaceForm(null, { region: state.selected }));
+    onClick('region-picked-clear', () => selectRegion(state.selected, true));
+    onClick('btn-add-region-trip', () => openTripForm(null, state.selected, state.city));
+    onClick('btn-add-place', () => openPlaceForm(null, { region: state.selected, city: state.city }));
 
     onClick('trip-like', toggleLiked);
     onClick('trip-edit', () => { const trip = currentTrip(); if (trip) openTripForm(trip, null); });
@@ -2880,7 +3218,7 @@
     // 기기를 돌리면(세로↔가로) 배치가 자리 잡은 뒤 지도 크기를 다시 잰다. 다시 맞추는 일은 지도의 resize 가 한다.
     window.matchMedia('(orientation: portrait)').addEventListener('change', () => {
       if (!map) return;
-      setTimeout(() => { map.invalidateSize(); renderLabels(); }, 200);
+      setTimeout(() => { map.invalidateSize(); renderMarks(); }, 200);
     });
 
     // 다른 탭에서 암호를 지우거나 바꾸면 따라간다. 뒤에 있던 탭은 알림을 놓칠 수 있어 다시 보일 때도 확인한다.
@@ -2946,6 +3284,7 @@
     const reload = () => window.location.reload();
     if (!window.L) { showBanner('지도 도구를 불러오지 못했습니다. 인터넷 연결을 확인해 주세요.', '다시 열기', reload); return; }
     const cityRows = fetchJson(DATA_URL.cities).catch(() => null); // 도시 목록은 없어도 되므로 기다리지 않고 실패도 넘긴다
+    const majorRows = fetchJson(DATA_URL.majors).catch(() => null);
     let geo;
     try {
       const loaded = await Promise.all([fetchJson(DATA_URL.kr), fetchJson(DATA_URL.world)]);
@@ -2960,7 +3299,7 @@
     sidoLabels = buildSidoLabels(geo.kr);
     initMap(geo);
     setMode('kr');
-    await Promise.all([sync({}), cityRows.then(adoptCities)]);
+    await Promise.all([sync({}), cityRows.then(adoptCities).then(() => majorRows).then(adoptMajors)]);
   }
 
   init();
