@@ -52,6 +52,7 @@
   const TAP_NEAR_PX = 16;        // 손가락이 빈 곳을 눌렀을 때 이 거리 안에서 가장 가까운 지역을 고른다
   const TAP_SLOP_PX = 10;        // 누른 채 이보다 많이 움직였으면 끌기로 본다
   const BIG_ENOUGH_PX = 32;      // 화면에서 짧은 변이 이만큼 되는 시·군은 시·도를 거치지 않고 바로 고른다
+  const SPECIAL_PX = 16;         // 독도: 지도를 줄여도 긴 변이 이보다 작아지지 않게 모양 그대로 키워 그린다
   const SEAM_PX = 2.5;           // 강조된 지역의 채움 테두리 굵기(채움 가장자리로 밑선이 비치지 않게)
   const LABEL_PX = 12;
   const HOVER_LABEL_PX = 14;
@@ -223,6 +224,7 @@
   let hoverMarker = null;
   let shownLabels = new Map();                         // key → { marker, box }
   const layers = { kr: null, world: null };
+  const wholeBounds = { kr: null, world: null };       // 전체 보기의 범위
 
   function regionId(scope, key) { return scope + '|' + key; }
   function isHomeCountry(region) { return region.scope === 'world' && region.key === HOME_COUNTRY; }
@@ -695,7 +697,7 @@
       byRegion: byRegion,
       kr: kr,
       world: entries.filter((e) => e.region.scope === 'world'),
-      home: kr.length ? Object.assign({ regionCount: kr.length }, summarize(home.visits, home.tripRatings, home.places)) : null,
+      home: kr.length ? Object.assign({ visitedText: visitedText(kr) }, summarize(home.visits, home.tripRatings, home.places)) : null,
       trips: trips, // 최근 여행부터
       tripById: tripById,
       places: places,
@@ -755,6 +757,14 @@
   /** 도형의 가장 큰 조각(섬이 여럿이면 본토) */
   function mainPiece(geometry) { return largest(piecesOf(geometry)); }
 
+  /** 다녀온 국내 지역을 세는 말. 독도는 시·군이 아니므로 따로 적는다: "시·군 3곳 · 독도 다녀옴" */
+  function visitedText(entries) {
+    const count = entries.filter((e) => !e.region.special).length;
+    return (count ? ['시·군 ' + count + '곳'] : []).concat(specialNames(entries)).join(' · ') + ' 다녀옴';
+  }
+
+  function specialNames(entries) { return entries.filter((e) => e.region.special).map((e) => e.region.label); }
+
   function featureKey(scope, feature) { return scope === 'kr' ? feature.properties.key : feature.properties.iso; }
 
   /** 국내 지역을 부르는 이름들. 대도시·세종은 key 가 시도 이름과 같다(부산, 부산시, 부산광역시). */
@@ -782,6 +792,7 @@
         region.name = scope === 'kr' ? p.key : (COUNTRY_ALIAS[key] || p.name_ko); // 패널·검색에 쓰는 이름
         region.label = scope === 'kr' ? p.label : region.name;                    // 지도 이름표
         region.sido = scope === 'kr' ? p.sido_short : '';
+        region.special = !!p.special; // 시·군이 아닌 곳(독도)
         // 검색용: main 은 이름(국내는 "속초시", "속초"도), other 는 다른 이름, search 는 중간 일치용
         region.main = (scope === 'kr' ? [region.name, p.label, p.label.replace(/[시군]$/, '')] : [region.name]).map(norm);
         region.other = (scope === 'kr' ? krNames(p) : [p.name_ko, p.name]).map(norm);
@@ -830,12 +841,20 @@
       ? [sum(main, (p) => p.lat * p.area) / region.area, sum(main, (p) => p.lng * p.area) / region.area]
       : [main[0].lat, main[0].lng];
     region.bounds = region.scope === 'kr' ? boundsOf(main) : growBounds(region.parts);
+    if (region.special) { // 두 섬을 함께 본다
+      region.bounds = boundsOf(region.parts);
+      region.center = [0, 1].map((i) => (region.bounds[0][i] + region.bounds[1][i]) / 2);
+      region.rings = region.parts.map((part) => part.ring); // 실제 크기의 윤곽(parts 는 growSpecials 가 키운다)
+      region.grown = 1;
+    }
     delete region.pieces; // parts(모든 조각의 윤곽과 범위)는 남긴다. 손가락이 누른 점에서 가까운 지역을 찾는 데 쓴다
   }
 
-  /** 시·도별 지역 묶음. 지역이 하나뿐인 시·도(서울, 세종 등)도 들어 있다. */
+  function specials() { return Array.from(regions.kr.values()).filter((region) => region.special); }
+
+  /** 시·도별 시·군 묶음. 지역이 하나뿐인 시·도(서울, 세종 등)도 들어 있고, 독도는 없다(시·도의 범위와 이름표 자리가 바다로 넓어진다). */
   function buildSidos() {
-    regions.kr.forEach((region) => { (sidos.get(region.sido) || sidos.set(region.sido, []).get(region.sido)).push(region); });
+    regions.kr.forEach((region) => { if (!region.special) (sidos.get(region.sido) || sidos.set(region.sido, []).get(region.sido)).push(region); });
   }
 
   function median(values) {
@@ -901,7 +920,8 @@
     cityLayer = L.layerGroup().addTo(map);
     layers.kr = buildLayer('kr', geo.kr);
     layers.world = buildLayer('world', geo.world);
-    map.on('zoomend', renderMarks);
+    Object.keys(layers).forEach((scope) => { wholeBounds[scope] = layers[scope].getBounds(); }); // 독도를 키우기 전에 재어 둔다
+    map.on('zoomend', () => { growSpecials(); renderMarks(); });
     map.on('click', onMapClick);
     map.on('dblclick', cancelTap);
     // 사용자가 직접 끌거나 확대했는지 적어 둔다. 앱이 맞추는 중의 확대·축소는 세지 않는다.
@@ -920,6 +940,25 @@
     watchPointer();
     // 창 크기는 그대로인데 지도 칸만 바뀌는 경우(안내 띠가 뜨고 사라질 때 등)도 알아챈다.
     if (window.ResizeObserver) new window.ResizeObserver(() => map.invalidateSize()).observe($('map'));
+  }
+
+  /**
+   * 독도는 실제 크기로는 확대해도 몇 픽셀뿐이다. 긴 변이 SPECIAL_PX 보다 작아지는 줌에서는 모양 그대로 키워 그린다.
+   * 누르기와 강조도 같은 모양을 쓰도록 parts 와 덧그림까지 함께 바꾼다. 충분히 확대하면 실제 크기로 돌아온다.
+   */
+  function growSpecials() {
+    specials().forEach((region) => {
+      const a = map.project(region.bounds[0], map.getZoom()), b = map.project(region.bounds[1], map.getZoom());
+      const grown = Math.max(1, SPECIAL_PX / Math.max(Math.abs(a.x - b.x), Math.abs(a.y - b.y)));
+      if (grown === region.grown) return;
+      region.grown = grown;
+      const [lat, lng] = region.center;
+      const rings = region.rings.map((ring) => ring.map((pt) => [lng + (pt[0] - lng) * grown, lat + (pt[1] - lat) * grown]));
+      const shape = rings.map((ring) => [ring.map((pt) => [pt[1], pt[0]])]);
+      region.parts = rings.map(ringStats);
+      const overlay = region.overlay ? region.overlay.lines.concat(region.overlay.caps) : [];
+      region.layers.concat(overlay).forEach((layer) => layer.setLatLngs(shape));
+    });
   }
 
   function buildLayer(scope, geojson) {
@@ -969,7 +1008,7 @@
     const selected = shown && state.selected === region;
     const hover = shown && state.hover === region;
     const marked = shown && state.highlight.has(region);
-    const inSido = shown && !!state.sido && region.sido === state.sido;
+    const inSido = shown && !!state.sido && region.sido === state.sido && !region.special;
     const fill = fillOf(region, hover).color;
     const base = { fillColor: fill, fillOpacity: 1, color: COLOR.line, weight: 0.7 };
     region.layers.forEach((layer) => layer.setStyle(base));
@@ -1025,7 +1064,7 @@
     raiseMarks();
   }
 
-  function modeBounds() { return layers[state.mode].getBounds(); }
+  function modeBounds() { return wholeBounds[state.mode]; }
 
   /** 지도가 화면에 보이는가(좁은 화면의 여행 탭·장소 탭에서는 숨겨져 크기가 0 이다) */
   function mapVisible() {
@@ -1107,17 +1146,18 @@
   }
 
   /** 범위가 화면에 들어오게 지도를 옮긴다. still 이면 애니메이션 없이(지도 크기가 바뀌어 다시 맞출 때). */
-  function fitView(bounds, base, still) {
+  function fitView(bounds, base, still, maxZoom) {
     const pad = padOf(base);
-    const options = { maxZoom: MAP_RULES[state.mode].focusZoom, paddingTopLeft: pad.topLeft, paddingBottomRight: pad.bottomRight };
+    const options = { maxZoom: maxZoom || MAP_RULES[state.mode].focusZoom, paddingTopLeft: pad.topLeft, paddingBottomRight: pad.bottomRight };
     if (still) options.animate = false;
     autoView();
     map.fitBounds(bounds, options);
   }
 
-  /** 지역들과 도시들이 모두 보이게 지도를 옮긴다(하와이 여행이면 미국 본토와 하와이가 함께). */
+  /** 지역들과 도시들이 모두 보이게 지도를 옮긴다(하와이 여행이면 미국 본토와 하와이가 함께). 독도만이면 두 섬의 모양이 보이게 끝까지 확대한다. */
   function fitRegions(list, cityList, still) {
-    fitView(focusBounds(list, cityList), isLowMap() ? FOCUS_PAD_LOW : FOCUS_PAD, still);
+    const maxZoom = list.every((region) => region.special) ? MAP_RULES.kr.maxZoom : 0;
+    fitView(focusBounds(list, cityList), isLowMap() ? FOCUS_PAD_LOW : FOCUS_PAD, still, maxZoom);
   }
 
   /**
@@ -1342,9 +1382,9 @@
     return state.sido || (state.selected && back && back.sido) || '';
   }
 
-  /** 시·도를 먼저 열어야 하는가. 지역이 하나뿐인 시·도, 이미 열어 둔 시·도, 화면에서 큼직한 시·군은 바로 고른다. */
+  /** 시·도를 먼저 열어야 하는가. 지역이 하나뿐인 시·도, 이미 열어 둔 시·도, 화면에서 큼직한 시·군, 바다에 홀로 있는 독도는 바로 고른다. */
   function needsSido(region) {
-    if (region.scope !== 'kr' || sidos.get(region.sido).length < 2) return false;
+    if (region.scope !== 'kr' || region.special || sidos.get(region.sido).length < 2) return false;
     return region.sido !== sidoInView() && shortSidePx(region) < BIG_ENOUGH_PX;
   }
 
@@ -1414,7 +1454,7 @@
     const summary = summaryOf(region);
     const parts = [region.name];
     if (isHomeCountry(region)) {
-      parts.push(summary ? '시·군 ' + summary.regionCount + '곳 다녀옴' : '누르면 국내 지도로');
+      parts.push(summary ? summary.visitedText : '누르면 국내 지도로');
     } else if (summary) {
       parts.push(summary.tripCount ? '여행 ' + summary.tripCount + '회' : '장소 ' + summary.placeCount + '곳');
     }
@@ -1444,9 +1484,9 @@
 
   function boxesOverlap(a, b) { return a.x1 < b.x2 && b.x1 < a.x2 && a.y1 < b.y2 && b.y1 < a.y2; }
 
-  /** 이름표를 놓는다. 밑에 깔리는 지역의 채움색이 진하면 흰 글자로 쓴다. */
+  /** 이름표를 놓는다. 밑에 깔리는 지역(없으면 null)의 채움색이 진하면 흰 글자로 쓴다. */
   function addLabel(latlng, text, under, extraClass) {
-    const tone = fillOf(under, false).dark ? ' map-label--on-dark' : '';
+    const tone = under && fillOf(under, false).dark ? ' map-label--on-dark' : '';
     const icon = L.divIcon({ className: 'map-label' + tone + (extraClass ? ' ' + extraClass : ''), html: h('span', '', text), iconSize: [0, 0] });
     return L.marker(latlng, { icon: icon, pane: 'labels', interactive: false, keyboard: false }).addTo(labelLayer);
   }
@@ -1457,17 +1497,23 @@
     return [at('', true), at('above', true), at('below', true), at('', false)];
   }
 
+  /** 독도 이름표: 언제나 띄우고, 섬을 가리지 않게 아래나 위의 바다에 놓는다. */
+  function specialLabels() {
+    return specials().map((r) => ({ key: r.key, text: r.label, spots: ['below', 'above'].map((side) => ({ pos: r.center, region: null, side: side, avoidDots: false })) }));
+  }
+
   /** 지금 줌·모드에서 보여 줄 이름표 후보. 앞에 있을수록 먼저 자리를 잡는다. */
   function labelCandidates() {
     const low = state.mode === 'kr' && map.getZoom() < MAP_RULES.kr.sggLabelZoom; // 시·군 이름을 다 띄우기에는 작은 줌
     const picking = (r) => !!state.sido && r.sido === state.sido;                  // 고르고 있는 시·도의 시·군
-    if (low && !state.sido) return sidoLabels;
-    const list = Array.from(regions[state.mode].values());
+    if (low && !state.sido) return sidoLabels.concat(specialLabels());
+    const list = Array.from(regions[state.mode].values()).filter((r) => !r.special);
     // 세계는 다녀온 나라만. 작은 줌의 시·도 화면은 그 시·도의 시·군 이름을 놓고, 남는 자리에 다른 시·도 이름을 놓는다.
     const shown = low ? list.filter(picking) : state.mode === 'kr' ? list : list.filter(summaryOf);
     const rank = (r) => (picking(r) ? 2e9 : 0) + (summaryOf(r) ? 1e9 : 0) + r.area; // 고르는 시·도 먼저, 다녀온 곳, 넓은 곳
     return shown.sort((a, b) => rank(b) - rank(a)).map((r) => ({ key: r.key, text: r.label, spots: regionLabelSpots(r) }))
       .concat(low ? sidoLabels.filter((cand) => cand.text !== state.sido) : [])
+      .concat(state.mode === 'kr' ? specialLabels() : [])
       .concat(cityLabelCandidates());
   }
 
@@ -1576,10 +1622,12 @@
 
   function renderStats() {
     const agg = state.agg;
-    const total = regions.kr.size;
-    $('stat-kr').textContent = agg.kr.length;
+    const total = regions.kr.size - specials().length; // 독도는 시·군 수에 세지 않고, 다녀왔으면 뒤에 따로 적는다
+    const visited = agg.kr.filter((entry) => !entry.region.special).length;
+    $('stat-kr').textContent = visited;
     $('stat-kr-total').textContent = total;
-    $('stat-kr-bar').style.width = (total ? agg.kr.length / total * 100 : 0) + '%';
+    $('stat-kr-special').textContent = specialNames(agg.kr).map((name) => ' · ' + name).join('');
+    $('stat-kr-bar').style.width = (total ? visited / total * 100 : 0) + '%';
     $('stat-world').textContent = agg.world.length; // 대한민국은 세지 않는다
     $('stat-trips').textContent = agg.trips.length;
     $('stat-places').textContent = agg.places.length;
@@ -1707,7 +1755,7 @@
     btn.type = 'button';
     const head = h('span', 'region__head');
     head.append(h('span', 'region__name', entry.region.name), ratingNode(entry.avg));
-    btn.append(head, h('span', 'region__meta', entry.isHome ? '시·군 ' + entry.regionCount + '곳 다녀옴 · 국내 지도에서 보기' : metaLine(entry)));
+    btn.append(head, h('span', 'region__meta', entry.isHome ? entry.visitedText + ' · 국내 지도에서 보기' : metaLine(entry)));
     btn.addEventListener('click', () => selectRegion(entry.region, true));
     li.append(btn);
     if (entry.cities.length) {
@@ -1750,14 +1798,15 @@
     return li;
   }
 
-  /** 지도에서 작은 시·군은 확대해도 누르기 어려우므로, 그 시·도의 시·군을 모두 버튼으로 내놓는다(가나다순). */
+  /** 지도에서 작은 시·군은 확대해도 누르기 어려우므로, 그 시·도의 시·군을 모두 버튼으로 내놓는다(가나다순, 독도는 경북의 맨 뒤). */
   function renderSido() {
     const list = sidos.get(state.sido).slice().sort((a, b) => a.label.localeCompare(b.label, 'ko'));
-    const visited = list.filter(summaryOf).length;
+    const all = list.concat(specials().filter((region) => region.sido === state.sido));
+    const visited = all.filter(summaryOf).length;
     $('sido-back').textContent = backLabel();
     $('sido-title').textContent = state.sido + ' 시·군 ' + list.length + '곳';
     $('sido-summary').textContent = '지도에서 누르거나 아래에서 골라 주세요.' + (visited ? ' ✓ 표시는 다녀온 곳입니다(' + visited + '곳).' : '');
-    $('sido-list').replaceChildren(...list.map(sidoButton));
+    $('sido-list').replaceChildren(...all.map(sidoButton));
   }
 
   /* ---------- 여행 한 줄 (여행 탭과 지역 상세가 같이 쓴다) ---------- */

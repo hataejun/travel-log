@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /* ==========================================================================
-   data/kr-sgg.json(시군구 경계 250개) → data/kr-regions.json(앱이 쓰는 시·군 167곳)
+   data/kr-sgg.json(시군구 경계 250개) → data/kr-regions.json(앱이 쓰는 시·군 167곳과 독도)
    사용법: node tools/build-kr-regions.js
    외부 패키지 없음. 원본은 고치지 않으며, 몇 번을 돌려도 같은 결과가 나온다.
 
@@ -19,7 +19,7 @@ const SRC = path.join(__dirname, '..', 'data', 'kr-sgg.json');
 const OUT = path.join(__dirname, '..', 'data', 'kr-regions.json');
 
 const GRID = 10000;          // 좌표 1도 = 10000칸(1칸 ≈ 10m)
-const EXPECTED = 167;
+const EXPECTED = 167;        // 시·군 수(독도는 따로 더한다)
 const METRO = new Set(['서울', '부산', '대구', '인천', '광주', '대전', '울산']);
 const AREA_WARN_PCT = 1;     // 합치기 전후 넓이 차이가 이보다 크면 눈에 띄게 표시
 const AREA_FAIL_PCT = 3;     // 이보다 크면 실패
@@ -46,6 +46,25 @@ function regionOf(p) {
 
 /** 원본 뒤에 이름이 바뀐 구. 옛 이름과 새 이름 모두로 찾을 수 있게 함께 남긴다. */
 const RENAMED_GU = { '인천 남구': '미추홀구' }; // 2018년 7월
+
+/**
+ * 원본에는 독도가 없다(경계를 단순화하며 빠졌다). 울릉군에 딸린 섬이지만 따로 기록할 수 있게 별도 지역으로 넣는다.
+ * special 은 시·군이 아니라는 표시다: 앱은 시·군 수에 세지 않고, 작은 지도에서는 모양 그대로 키워 그린다.
+ * 윤곽은 서도와 동도의 실제 위치와 넓이(약 0.089km², 0.073km²)에 맞춘 어림값이다.
+ */
+const DOKDO = {
+  type: 'Feature',
+  properties: { key: '경북 독도', sido: '경상북도', sido_short: '경북', label: '독도', gu: [], special: true },
+  geometry: {
+    type: 'MultiPolygon',
+    coordinates: [
+      [[[131.863, 37.2424], [131.8634, 37.241], [131.8643, 37.2404], [131.8654, 37.2405], [131.8663, 37.2412], [131.8667, 37.2423],
+        [131.8659, 37.243], [131.8653, 37.2438], [131.8643, 37.2434], [131.8635, 37.2432], [131.863, 37.2424]]],
+      [[[131.8678, 37.2391], [131.8683, 37.2381], [131.8693, 37.2376], [131.8702, 37.238], [131.8711, 37.2387], [131.8708, 37.2397],
+        [131.8713, 37.2406], [131.8703, 37.2409], [131.8694, 37.2404], [131.8685, 37.2402], [131.8678, 37.2391]]],
+    ],
+  },
+};
 
 function polygonsOf(geometry) { return geometry.type === 'Polygon' ? [geometry.coordinates] : geometry.coordinates; }
 
@@ -376,6 +395,8 @@ function main() {
   });
 
   if (features.length !== EXPECTED) errors.push('지역 수가 ' + features.length + '곳입니다(기대값 ' + EXPECTED + ').');
+  features.push(DOKDO);
+  DOKDO.geometry.coordinates.map((polygon) => ringProblem(polygon[0].map(toGrid))).filter(Boolean).forEach((text) => errors.push('독도: ' + text));
   if (new Set(features.map((f) => f.properties.key)).size !== features.length) errors.push('key 가 겹칩니다.');
 
   console.log('합친 지역의 넓이 변화(원래 구 넓이 합 대비): 전체 = 구 사이 겹침·안쪽 틈 + 바깥으로 트인 틈 메움');
@@ -390,7 +411,7 @@ function main() {
   }
   // 한 줄에 지역 하나씩 써서 바뀐 곳을 비교하기 쉽게 한다.
   fs.writeFileSync(OUT, '{"type":"FeatureCollection","features":[\n' + features.map((f) => JSON.stringify(f)).join(',\n') + '\n]}\n');
-  console.log('검사 통과: 지역 ' + features.length + '곳(합친 곳 ' + report.length + ') → ' + path.relative(process.cwd(), OUT));
+  console.log('검사 통과: 시·군 ' + (features.length - 1) + '곳과 독도(합친 곳 ' + report.length + ') → ' + path.relative(process.cwd(), OUT));
 }
 
 main();
