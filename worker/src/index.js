@@ -9,12 +9,13 @@
  *   POST   /api/places       → 장소 1개 upsert (If-Match 는 선택)
  *   DELETE /api/places/:id   → 장소 1개 삭제 (If-Match 는 선택)
  *
- * 사진(R2). PUBLIC_READ 가 "true" 여도 사진 경로는 언제나 가족 암호가 필요하다.
+ * 사진(Workers KV). PUBLIC_READ 가 "true" 여도 사진 경로는 언제나 가족 암호가 필요하다.
  *   PUT    /api/photos/:id/:size  → 사진 파일 1개 올리기. size 는 full(긴 쪽 1600) | thumb(목록용). 본문은 JPEG 바이트
  *   GET    /api/photos/:id/:size  → 사진 파일 받기(image/jpeg)
  *   DELETE /api/photos/:id        → 사진 1장(두 크기)을 지운다. 기록이 쓰고 있으면 409
  *   GET    /api/photos            → 쓰는 용량과, 오래된 쓰이지 않는 사진의 수·용량
- *   POST   /api/photos/cleanup    → 오래된 쓰이지 않는 사진을 지운다
+ *   POST   /api/photos/cleanup    → 오래된 쓰이지 않는 사진을 지운다(한 번에 50장까지)
+ *   KV 의 무료 한도(하루 쓰기·지우기 각 1,000번 등)에 걸리면 503 과 code(photo_daily_limit 등)로 답한다. 요금은 나오지 않는다.
  *
  * 바인딩/환경:
  *   DB               D1 데이터베이스 (schema.sql)
@@ -22,9 +23,9 @@
  *                    없으면 읽기와 쓰기를 모두 거부한다(503).
  *   ALLOWED_ORIGINS  쉼표 구분 origin 목록. 정확히 일치하는 origin 만 CORS 허용
  *   PUBLIC_READ      정확히 "true" 일 때만 GET 을 암호 없이 연다. 없거나 다른 값이면 비공개(기본).
- *   PHOTOS           (선택) R2 버킷. 없으면 사진 경로만 503 이고 나머지는 그대로 동작한다.
- *                    버킷은 공개 접근(r2.dev 주소, 공개 도메인)을 켜지 않는다 — 사진은 이 Worker 를 거쳐서만 나간다.
- *   PHOTO_LIMIT_BYTES (선택) 사진 전체 용량 상한을 더 낮출 때만 쓴다(바이트). 8GB 보다 크게는 못 한다.
+ *   PHOTOS           (선택) Workers KV 네임스페이스. 없으면 사진 경로만 503 이고 나머지는 그대로 동작한다.
+ *                    KV 에는 공개 주소가 없다 — 사진은 이 Worker 를 거쳐서만 나간다.
+ *   PHOTO_LIMIT_BYTES (선택) 사진 전체 용량 상한을 더 낮출 때만 쓴다(바이트). 900MB 보다 크게는 못 한다.
  *   AUTH_LIMITER     (선택) rate limiting 바인딩. 틀린 암호를 되풀이해 보내는 주소를 잠시 막는다.
  *                    바인딩이 없거나 실패해도 인증은 그대로 동작한다.
  */
@@ -46,9 +47,13 @@ const MAX_TRACKED_CLIENTS = 5000;     // 실패를 기억해 두는 주소 수�
 // 사진. 번호는 앱이 만든다(f_ 로 시작). 이 모양이 아니면 받지 않으므로 경로를 조작할 수 없다.
 const PHOTO_ID_RE = /^f_[a-z0-9_]{6,60}$/;
 const PHOTO_MAX_BYTES = { full: 3 * 1024 * 1024, thumb: 400 * 1024 }; // 크기별 파일 1개의 상한
-const PHOTO_TOTAL_BYTES = 8 * 1024 * 1024 * 1024; // 전체 용량 상한(R2 무료 10GB 안쪽). 넘으면 올리기를 거절한다
+const PHOTO_TOTAL_BYTES = 900 * 1000 * 1000; // 전체 용량 상한(KV 무료 1GB 안쪽). 넘으면 올리기를 거절한다
 const PHOTO_ORPHAN_DAYS = 7;       // 올린 지 이만큼 지났고 어느 기록도 쓰지 않는 사진만 정리 대상이다
-const PHOTO_CLEANUP_BATCH = 100;   // 정리 한 번에 지우는 사진 수(요청 1건의 하위 요청·쿼리 한도 안쪽)
+// 정리 한 번에 지우는 사진 수. 사진 1장 = KV 지우기 2번이라 한 번에 100번까지다
+// (KV 무료: 요청 1건에 1,000번, 하루에 1,000번 — 하루에 500장까지 지울 수 있다).
+const PHOTO_CLEANUP_BATCH = 50;
+const PHOTO_DELETE_MAX_FAILS = 3;  // KV 지우기가 이만큼 실패하면 그 요청에서는 더 시도하지 않는다
+const PHOTO_RACE_MARK = ' upload-race'; // 올리기와 지우기가 겹쳤을 때 남기는 지움 표시의 꼬리(지우던 쪽의 표시 값과 달라야 한다)
 
 const ALLOW_METHODS = 'GET, PUT, POST, DELETE, OPTIONS';
 const ALLOW_HEADERS = 'authorization, content-type, if-match';
@@ -152,8 +157,8 @@ function matchRoute(path) {
 
 async function getPlaces(env, cors) {
   const doc = await readDocument(env);
-  // 앱은 이 값이 true 일 때만 사진 넣기를 보여 준다. 버킷이 묶여 있고 사진 목록 테이블(schema.sql)도 있어야 한다.
-  doc.photosEnabled = hasBucket(env) && (await hasPhotoTable(env));
+  // 앱은 이 값이 true 일 때만 사진 넣기를 보여 준다. KV 가 묶여 있고 사진 목록 테이블(schema.sql)도 있어야 한다.
+  doc.photosEnabled = hasPhotoStore(env) && (await hasPhotoTable(env));
   return documentResponse(200, doc, cors);
 }
 
@@ -218,7 +223,7 @@ async function upsertPlace(request, env, cors) {
   const statements = [];
   if (expected !== null) statements.push(versionGuard(db, expected));
   // 이 저장으로 기록에 새로 들어오는 사진은 서버에 살아 있어야 한다(사진 지우기와 겹쳐도 없는 사진을 가리키지 않게).
-  const photoIds = hasBucket(env) ? photoIdsOf(place) : [];
+  const photoIds = hasPhotoStore(env) ? photoIdsOf(place) : [];
   if (photoIds.length) statements.push(photoGuard(db, place.id, photoIds));
   statements.push(
     db
@@ -275,21 +280,27 @@ async function deletePlace(request, env, cors, id) {
   });
 }
 
-/* ------------------------------------------------------------------ 사진 (R2 + D1 photo_files) */
+/* ------------------------------------------------------------------ 사진 (Workers KV + D1 photo_files) */
 
 /**
- * 사진 파일은 R2 에, 그 목록(번호·크기·내용 지문·올린 때)은 D1 의 photo_files 에 둔다.
+ * 사진 파일은 Workers KV 에, 그 목록(번호·크기·내용 지문·올린 때)은 D1 의 photo_files 에 둔다.
+ * KV 는 무료 한도를 넘으면 과금되지 않고 그 종류의 호출이 실패할 뿐이라, 요금이 나올 길이 없다.
+ * "있다/없다/지워도 된다"는 판단은 모두 D1 이 한다(D1 은 쓰자마자 읽힌다). KV 는 파일 내용만 들고 있다 —
+ * KV 는 바꾼 내용이 다른 지역에 보이기까지 1분쯤 걸릴 수 있어서 판단의 근거로 쓰지 않는다.
  * 지켜야 할 순서:
- *   올리기  D1 에 행을 먼저 넣고(용량 상한과 덮어쓰기 금지를 이 한 문장이 판정한다) 그다음 R2 에 넣는다.
- *           → photo_files 는 언제나 R2 에 있는 것을 모두 담는다(용량을 적게 세지 않고, 정리가 놓치는 파일이 없다).
- *   지우기  D1 에서 "어느 기록도 쓰지 않을 때만" 지움 표시(deleted_at)를 하고 → R2 에서 지우고 → 행을 지운다.
+ *   올리기  D1 에 행을 먼저 넣고(용량 상한과 덮어쓰기 금지를 이 한 문장이 판정한다) 그다음 KV 에 넣는다.
+ *           → photo_files 는 언제나 KV 에 있는 것을 모두 담는다(용량을 적게 세지 않고, 정리가 놓치는 파일이 없다).
+ *           KV 에 넣은 뒤 행이 그대로인지 한 번 더 본다. 그 사이 지우기가 끼어들었으면 "지우는 중" 행을 남겨
+ *           방금 넣은 파일이 목록에서 빠지지 않게 한다(putPhoto 의 설명 참고).
+ *   지우기  D1 에서 "어느 기록도 쓰지 않을 때만" 지움 표시(deleted_at)를 하고 → KV 에서 파일을 하나씩 지우고
+ *           → KV 에서 지우는 데 성공한 파일의 행만 지운다. 실패한 파일은 지움 표시가 남아 다음 지우기·정리 때 다시 지운다.
  *           기록 저장(POST)은 새로 넣는 사진이 살아 있는지를 같은 D1 트랜잭션에서 확인한다(photoGuard).
  *           D1 이 한 번에 하나씩 쓰므로, "쓰는지 확인"과 "기록 저장"이 엇갈려 기록이 지워진 사진을 가리키는 일이 없다.
- *           R2 삭제가 실패하면 지움 표시가 남아 다음 지우기·정리 때 다시 지운다.
  */
 
-function hasBucket(env) {
-  return !!env.PHOTOS && typeof env.PHOTOS.get === 'function';
+function hasPhotoStore(env) {
+  // getWithMetadata 는 KV 에만 있다. 다른 종류의 저장소가 PHOTOS 로 묶여 있으면 사진을 꺼 둔다.
+  return !!env.PHOTOS && typeof env.PHOTOS.get === 'function' && typeof env.PHOTOS.getWithMetadata === 'function';
 }
 
 async function hasPhotoTable(env) {
@@ -312,8 +323,64 @@ function photoLimit(env) {
   return Number.isFinite(custom) && custom > 0 ? Math.min(custom, PHOTO_TOTAL_BYTES) : PHOTO_TOTAL_BYTES;
 }
 
+/* ---------- KV 호출이 실패했을 때 ---------- */
+
+const KV_LIMIT_RESET = '한국 시간 오전 9시';
+const KV_FAILURE_TEXT = {
+  put: {
+    daily: '오늘 올릴 수 있는 사진 수(무료 한도)를 다 썼습니다. ' + KV_LIMIT_RESET + '가 지난 뒤에 다시 올려 주세요. 새로 넣은 사진을 빼면 기록은 지금도 저장됩니다.',
+    busy: '같은 사진을 너무 빨리 다시 올렸습니다. 조금 뒤에 다시 시도해 주세요. 계속 안 되면 오늘 올릴 수 있는 한도를 다 쓴 것일 수 있습니다(' + KV_LIMIT_RESET + '에 풀립니다).',
+    unknown: '사진 저장소에 사진을 넣지 못했습니다. 조금 뒤에 다시 시도해 주세요. 계속 안 되면 오늘 올릴 수 있는 한도를 다 쓴 것일 수 있습니다(' + KV_LIMIT_RESET + '에 풀립니다).',
+  },
+  delete: {
+    daily: '오늘 지울 수 있는 사진 수(무료 한도)를 다 썼습니다. ' + KV_LIMIT_RESET + '가 지난 뒤에 다시 시도해 주세요.',
+    busy: '사진 저장소가 잠시 바쁩니다. 조금 뒤에 다시 시도해 주세요. 계속 안 되면 오늘 지울 수 있는 한도를 다 쓴 것일 수 있습니다(' + KV_LIMIT_RESET + '에 풀립니다).',
+    unknown: '사진 저장소에서 사진을 지우지 못했습니다. 조금 뒤에 다시 시도해 주세요. 계속 안 되면 오늘 지울 수 있는 한도를 다 쓴 것일 수 있습니다(' + KV_LIMIT_RESET + '에 풀립니다).',
+  },
+  get: {
+    daily: '오늘 사진을 받을 수 있는 횟수(무료 한도)를 다 썼습니다. ' + KV_LIMIT_RESET + '가 지난 뒤에 다시 보입니다.',
+    busy: '사진 저장소가 잠시 바쁩니다. 조금 뒤에 다시 시도해 주세요.',
+    unknown: '사진 저장소에서 사진을 받지 못했습니다. 조금 뒤에 다시 시도해 주세요.',
+  },
+};
+const KV_FAILURE_CODE = { daily: 'photo_daily_limit', busy: 'photo_busy', unknown: 'photo_store_unavailable' };
+
+/**
+ * KV 가 던진 오류의 종류: daily(하루 한도를 다 씀) | busy(같은 키를 1초에 두 번 이상 씀 등, 429) | unknown.
+ * 문구로 가르지만 문구에 기대지는 않는다 — 어느 쪽인지 모르면 unknown 이고, 그때도 "잠시 뒤 다시"로 답한다(500 이 아니다).
+ */
+function kvFailureKind(err) {
+  const text = String((err && err.message) || err || '').toLowerCase();
+  if (/limit exceeded|exceeded[^.]*limit|for the day|daily|quota/.test(text)) return 'daily';
+  if (/\b429\b|too many requests|rate limit/.test(text)) return 'busy';
+  return 'unknown';
+}
+
+/** 다음 00:00 UTC(= 한국 시간 오전 9시, KV 하루 한도가 풀리는 때)까지 남은 초 */
+function secondsToKvReset() {
+  const now = new Date();
+  const next = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1);
+  return Math.max(1, Math.ceil((next - now.getTime()) / 1000));
+}
+
+function kvRetryAfter(kind) {
+  return kind === 'daily' ? secondsToKvReset() : kind === 'busy' ? 2 : 10;
+}
+
+/**
+ * KV 호출(op: put | delete | get) 실패를 응답으로 바꾼다. 셋 다 503 + Retry-After 이고 code 로 가른다.
+ * 로그에는 어느 호출이 어떤 종류로 실패했는지만 남긴다(KV 가 준 문구에는 사진 내용이 없다. 길이는 자른다).
+ */
+function kvFailure(op, err) {
+  const kind = kvFailureKind(err);
+  console.error('KV ' + op + ' 실패(' + kind + '):', String((err && err.message) || err || '').slice(0, 200));
+  return new HttpError(503, KV_FAILURE_CODE[kind], KV_FAILURE_TEXT[op][kind], {
+    headers: { 'Retry-After': String(kvRetryAfter(kind)) },
+  });
+}
+
 async function handlePhoto(route, method, request, env, cors) {
-  if (!hasBucket(env)) {
+  if (!hasPhotoStore(env)) {
     throw new HttpError(503, 'photos_disabled', '이 서버에는 사진 저장 공간이 연결되어 있지 않습니다.');
   }
   if (route.id !== undefined && !PHOTO_ID_RE.test(route.id)) {
@@ -354,40 +421,84 @@ async function putPhoto(request, env, cors, id, size) {
   const sha = await sha256Hex(bytes);
   const now = new Date().toISOString();
   const db = env.DB;
+  const exists = () => new HttpError(409, 'photo_exists', '같은 번호의 다른 사진이 이미 있습니다.');
 
-  // 한 문장으로: 전체 용량이 상한 안쪽일 때만, 같은 번호·크기가 아직 없을 때만 행을 넣는다.
+  // 한 문장으로: 전체 용량이 상한 안쪽일 때만, 같은 번호·크기가 아직 없을 때만, 그 번호를 지우는 중이 아닐 때만 행을 넣는다.
   const inserted = await db
     .prepare(
       'INSERT INTO photo_files (id, size, bytes, sha256, created_at) ' +
         'SELECT ?1, ?2, ?3, ?4, ?5 WHERE (SELECT COALESCE(SUM(bytes), 0) FROM photo_files) + ?3 <= ?6 ' +
+        'AND NOT EXISTS (SELECT 1 FROM photo_files WHERE id = ?1 AND deleted_at IS NOT NULL) ' +
         'ON CONFLICT(id, size) DO NOTHING'
     )
     .bind(id, size, bytes.length, sha, now, photoLimit(env))
     .run();
   const isNew = inserted.meta.changes > 0;
   if (!isNew) {
-    const row = await db.prepare('SELECT sha256, deleted_at FROM photo_files WHERE id = ?1 AND size = ?2').bind(id, size).first();
-    if (!row) {
+    const row = await db
+      .prepare(
+        'SELECT (SELECT sha256 FROM photo_files WHERE id = ?1 AND size = ?2) AS sha256, ' +
+          '(SELECT COUNT(*) FROM photo_files WHERE id = ?1 AND deleted_at IS NOT NULL) AS dying'
+      )
+      .bind(id, size)
+      .first();
+    // 지우는 중인 번호(한쪽 크기만 지워진 경우 포함)에는 올리지 못한다.
+    if (row && row.dying) throw exists();
+    if (!row || !row.sha256) {
       throw new HttpError(507, 'photo_storage_full', '사진 저장 공간이 가득 찼습니다. 설정에서 쓰이지 않는 사진을 정리하거나, 사진이 있는 기록을 지운 뒤 다시 올려 주세요.');
     }
     // 이미 있는 번호: 같은 내용을 다시 보낸 것(끊긴 뒤의 재시도)만 받아 주고, 다른 내용으로는 덮어쓰지 않는다.
-    if (row.deleted_at || row.sha256 !== sha) {
-      throw new HttpError(409, 'photo_exists', '같은 번호의 다른 사진이 이미 있습니다.');
-    }
+    if (row.sha256 !== sha) throw exists();
   }
-  // Content-Type 은 보낸 쪽 말이 아니라 서버가 정한다.
-  await env.PHOTOS.put(photoKey(id, size), bytes, { httpMetadata: { contentType: 'image/jpeg' } });
+  // KV 에 넣는다. 종류(image/jpeg)는 저장하지 않는다 — 내보낼 때 서버가 정한다.
+  // 실패하면(하루 쓰기 한도, 같은 키 1초 1번 제한, 그 밖의 오류) 행은 그대로 둔다: 실제로는 들어갔을 수도 있기 때문이다.
+  // 같은 내용을 다시 올리면 채워지고, 아니면 올린 지 7일 뒤 정리 대상이 된다.
+  try {
+    await env.PHOTOS.put(photoKey(id, size), bytes, { metadata: { bytes: bytes.length, sha256: sha } });
+  } catch (err) {
+    throw kvFailure('put', err);
+  }
+  // 넣는 사이에 다른 요청이 이 번호를 지웠을 수 있다(지움 표시 → KV 에서 지움 → 행을 지움).
+  // 그 지우기가 KV 를 먼저 지나갔다면 방금 넣은 파일이 목록에 없는 채로 남는다. 그래서 행이 살아 있는지 다시 보고,
+  // 아니면 "지우는 중" 행을 (새 표시 값으로) 남긴다 — 지우던 쪽은 자기가 본 표시 값의 행만 지우므로 이 행은 남고,
+  // 다음 정리가 파일과 함께 치운다. 올린 쪽에는 번호가 겹친 것으로 답한다(앱은 새 번호로 다시 올린다).
+  const live = await db
+    .prepare('SELECT 1 AS x FROM photo_files WHERE id = ?1 AND size = ?2 AND deleted_at IS NULL')
+    .bind(id, size)
+    .first();
+  if (!live) {
+    await db
+      .prepare(
+        'INSERT INTO photo_files (id, size, bytes, sha256, created_at, deleted_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6) ' +
+          'ON CONFLICT(id, size) DO UPDATE SET deleted_at = excluded.deleted_at'
+      )
+      .bind(id, size, bytes.length, sha, now, new Date().toISOString() + PHOTO_RACE_MARK)
+      .run();
+    throw exists();
+  }
   return json(isNew ? 201 : 200, { id: id, size: size, bytes: bytes.length }, cors);
 }
 
 async function getPhoto(env, cors, id, size) {
-  const object = await env.PHOTOS.get(photoKey(id, size));
-  if (!object) throw new HttpError(404, 'photo_not_found', '해당 번호의 사진이 없습니다.');
+  // 있는지는 D1 이 답한다: 지운(지우는 중인) 사진은 KV 에 아직 남아 보이더라도 내보내지 않는다.
+  const row = await env.DB
+    .prepare('SELECT 1 AS x FROM photo_files WHERE id = ?1 AND size = ?2 AND deleted_at IS NULL')
+    .bind(id, size)
+    .first();
+  if (!row) throw new HttpError(404, 'photo_not_found', '해당 번호의 사진이 없습니다.');
+  let data;
+  try {
+    data = await env.PHOTOS.get(photoKey(id, size), 'arrayBuffer');
+  } catch (err) {
+    throw kvFailure('get', err);
+  }
+  // 목록에는 있는데 KV 에 아직 안 보인다: 다른 기기가 방금 올린 사진은 1분쯤 뒤에 보일 수 있다(또는 올리다 만 사진).
+  if (!data) throw new HttpError(404, 'photo_not_found', '사진을 찾지 못했습니다. 방금 올린 사진이면 1분쯤 뒤에 보입니다.');
   const headers = Object.assign(
     {
       // 저장된 값이 아니라 서버가 정한 종류로만 내보낸다. 브라우저가 내용을 보고 다른 종류로 풀지 못하게 한다.
       'Content-Type': 'image/jpeg',
-      'Content-Length': String(object.size),
+      'Content-Length': String(data.byteLength),
       'Cache-Control': 'no-store',
       'X-Content-Type-Options': 'nosniff',
       'X-Robots-Tag': 'noindex, nofollow',
@@ -395,7 +506,46 @@ async function getPhoto(env, cors, id, size) {
     },
     cors
   );
-  return new Response(object.body, { status: 200, headers: headers });
+  return new Response(data, { status: 200, headers: headers });
+}
+
+/**
+ * 지움 표시가 된 행들({ id, size, bytes, deleted_at })의 파일을 KV 에서 하나씩 지운다(KV 의 delete 는 키 하나만 받는다).
+ * → { done: 지운 행들, failed: 못 지운 행들, error: 첫 오류 }
+ * 하루 지우기 한도에 걸렸거나 실패가 PHOTO_DELETE_MAX_FAILS 번 쌓이면 남은 것은 시도하지 않는다(안 될 호출을 되풀이하지 않는다).
+ * KV 에 없는 키를 지우는 것은 성공이다.
+ */
+async function deleteFiles(env, rows) {
+  const done = [];
+  const failed = [];
+  let error = null;
+  let stop = false;
+  for (const row of rows) {
+    if (stop) { failed.push(row); continue; }
+    try {
+      await env.PHOTOS.delete(photoKey(row.id, row.size));
+      done.push(row);
+    } catch (err) {
+      failed.push(row);
+      if (!error) error = err;
+      if (kvFailureKind(err) === 'daily' || failed.length >= PHOTO_DELETE_MAX_FAILS) stop = true;
+    }
+  }
+  return { done: done, failed: failed, error: error };
+}
+
+/** KV 에서 지우는 데 성공한 파일의 행만 지운다. 그 사이 표시 값이 바뀐 행(올리기와 겹친 행)은 남긴다. */
+async function removeRows(db, rows) {
+  if (!rows.length) return;
+  const list = JSON.stringify(rows.map(function (row) { return { id: row.id, size: row.size, mark: row.deleted_at }; }));
+  await db
+    .prepare(
+      'DELETE FROM photo_files WHERE EXISTS (SELECT 1 FROM json_each(?1) AS j ' +
+        "WHERE json_extract(j.value, '$.id') = photo_files.id AND json_extract(j.value, '$.size') = photo_files.size " +
+        "AND json_extract(j.value, '$.mark') = photo_files.deleted_at)"
+    )
+    .bind(list)
+    .run();
 }
 
 async function deletePhoto(env, cors, id) {
@@ -421,8 +571,14 @@ async function deletePhoto(env, cors, id) {
     // 이미 없는 사진: 지운 것으로 답한다(같은 요청을 다시 보내도 성공).
     return json(200, { deleted: id, existed: false }, cors);
   }
-  await env.PHOTOS.delete(Object.keys(PHOTO_MAX_BYTES).map(function (size) { return photoKey(id, size); }));
-  await db.prepare('DELETE FROM photo_files WHERE id = ?1 AND deleted_at IS NOT NULL').bind(id).run();
+  const rows = await db
+    .prepare('SELECT id, size, bytes, deleted_at FROM photo_files WHERE id = ?1 AND deleted_at IS NOT NULL ORDER BY size')
+    .bind(id)
+    .all();
+  const outcome = await deleteFiles(env, rows.results);
+  await removeRows(db, outcome.done);
+  // 하나라도 못 지웠으면 실패로 답한다. 못 지운 파일의 행은 지움 표시와 함께 남아, 같은 요청을 다시 보내거나 정리하면 마저 지워진다.
+  if (outcome.failed.length) throw kvFailure('delete', outcome.error);
   return json(200, { deleted: id, existed: true }, cors);
 }
 
@@ -460,13 +616,17 @@ async function photoUsage(env, cors) {
   return json(200, await photoSummary(env), cors);
 }
 
-/** 오래된 쓰이지 않는 사진을 한 번에 PHOTO_CLEANUP_BATCH 장까지 지운다. 지우기 전 확인은 deletePhoto 와 같다. */
+/**
+ * 오래된 쓰이지 않는 사진을 한 번에 PHOTO_CLEANUP_BATCH 장까지 지운다. 지우기 전 확인은 deletePhoto 와 같다.
+ * KV 에서 지우다 일부가 실패해도(하루 지우기 한도 등) 200 으로 답하고, 지운 만큼만 deleted 에, 못 지운 것은 failed 에 적는다.
+ * 못 지운 사진은 지움 표시가 남아 다음 정리 때 맨 먼저 다시 지운다.
+ */
 async function cleanupPhotos(env, cors) {
   const db = env.DB;
   const now = new Date().toISOString();
   const found = await db.prepare(ORPHANS_SQL + ' ORDER BY MIN(created_at) LIMIT ?2').bind(orphanCutoff(), PHOTO_CLEANUP_BATCH).all();
   const candidates = JSON.stringify(found.results.map(function (row) { return row.id; }));
-  let deleted = [];
+  let outcome = { done: [], failed: [], error: null };
   if (found.results.length) {
     await db
       .prepare(
@@ -477,21 +637,26 @@ async function cleanupPhotos(env, cors) {
       .bind(candidates, now)
       .run();
     const marked = await db
-      .prepare('SELECT id, size, bytes FROM photo_files WHERE deleted_at IS NOT NULL AND id IN (SELECT value FROM json_each(?1))')
+      .prepare(
+        'SELECT id, size, bytes, deleted_at FROM photo_files ' +
+          'WHERE deleted_at IS NOT NULL AND id IN (SELECT value FROM json_each(?1)) ORDER BY created_at, id, size'
+      )
       .bind(candidates)
       .all();
-    deleted = marked.results;
+    outcome = await deleteFiles(env, marked.results);
+    await removeRows(db, outcome.done);
   }
-  const ids = Array.from(new Set(deleted.map(function (row) { return row.id; })));
-  if (ids.length) {
-    await env.PHOTOS.delete(deleted.map(function (row) { return photoKey(row.id, row.size); }));
-    await db
-      .prepare('DELETE FROM photo_files WHERE deleted_at IS NOT NULL AND id IN (SELECT value FROM json_each(?1))')
-      .bind(JSON.stringify(ids))
-      .run();
+  const idsOf = function (rows) { return new Set(rows.map(function (row) { return row.id; })); };
+  const left = idsOf(outcome.failed); // 한쪽 크기라도 못 지운 사진은 지운 것으로 세지 않는다
+  const gone = Array.from(idsOf(outcome.done)).filter(function (id) { return !left.has(id); });
+  const bytes = outcome.done.reduce(function (acc, row) { return acc + row.bytes; }, 0);
+  const body = { deleted: { photos: gone.length, bytes: bytes } };
+  if (outcome.failed.length) {
+    const kind = kvFailureKind(outcome.error);
+    console.error('KV delete 실패(' + kind + '):', String((outcome.error && outcome.error.message) || outcome.error || '').slice(0, 200));
+    body.failed = { photos: left.size, code: KV_FAILURE_CODE[kind], error: KV_FAILURE_TEXT.delete[kind], retryAfter: kvRetryAfter(kind) };
   }
-  const bytes = deleted.reduce(function (acc, row) { return acc + row.bytes; }, 0);
-  return json(200, Object.assign({ deleted: { photos: ids.length, bytes: bytes } }, await photoSummary(env)), cors);
+  return json(200, Object.assign(body, await photoSummary(env)), cors);
 }
 
 /** 기록의 photos 배열에 적힌 사진 번호들(모양이 맞는 것만, 겹치지 않게). */

@@ -10,13 +10,15 @@ binding = "DB"
 database_name = "travel-log"
 database_id = "2ebe7258-f98b-42d4-b16d-d37a34ef2c83"
 
-# R2 바인딩(사진 저장, 7단계). Worker 코드에서는 env.PHOTOS 로 접근한다.
-# 버킷은 `npx wrangler@latest r2 bucket create travel-log-photos` 로 만든다(먼저 대시보드에서 R2 구독 신청이 필요하다).
-# 버킷의 공개 접근(r2.dev 공개 주소, 공개 사용자 도메인)은 켜지 않는다 — 켜면 암호 없이 사진이 열린다. 사진은 이 Worker 를 거쳐서만 나간다.
+# KV 바인딩(사진 저장, 7단계). Worker 코드에서는 env.PHOTOS 로 접근한다.
+# 네임스페이스는 `npx wrangler@latest kv namespace create travel-log-photos` 로 만들고, 출력된 id 를 아래에 넣는다.
+# (로컬 개발 `--local` 은 이 플레이스홀더 그대로도 동작한다. 배포는 실제 id 가 있어야 한다.)
+# KV 는 결제 수단 없이 쓰고, 무료 한도(저장 1GB, 하루 쓰기·지우기 각 1,000번, 읽기 10만 번)를 넘으면 과금이 아니라 그 호출이 실패한다.
+# KV 에는 공개 주소가 없다 — 사진은 이 Worker(가족 암호 필요)를 거쳐서만 나간다.
 # 이 블록을 지우면 사진 경로만 503 이 되고 나머지 기능은 그대로 동작한다.
-[[r2_buckets]]
+[[kv_namespaces]]
 binding = "PHOTOS"
-bucket_name = "travel-log-photos"
+id = "3a1da1f26eda421ebebdf1a81e5cec7a"
 
 [vars]
 # CORS 허용 origin (쉼표 구분, 정확히 일치하는 것만 허용). 경로나 끝 슬래시를 붙이지 않는다.

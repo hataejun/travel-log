@@ -32,10 +32,12 @@ CREATE TABLE IF NOT EXISTS meta (
 INSERT OR IGNORE INTO meta (k, v) VALUES ('version', '1');
 INSERT OR IGNORE INTO meta (k, v) VALUES ('updatedAt', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
 
--- 사진 목록(7단계). 사진 파일은 R2 에 있고, 여기에는 파일마다 한 줄씩 적는다(사진 1장 = full · thumb 두 줄).
---   · 전체 용량 상한: Worker 가 올리기 전에 SUM(bytes) 로 확인한다.
+-- 사진 목록(7단계). 사진 파일은 Workers KV 에 있고, 여기에는 파일마다 한 줄씩 적는다(사진 1장 = full · thumb 두 줄).
+--   KV 는 바꾼 내용이 조금 늦게 보일 수 있어서, "있다/없다/지워도 된다"는 판단은 이 테이블로만 한다.
+--   · 전체 용량 상한(900MB): Worker 가 올리기 전에 SUM(bytes) 로 확인한다.
 --   · 덮어쓰기 금지: 같은 번호·크기가 이미 있으면 내용 지문(sha256)이 같을 때만 다시 받는다.
---   · deleted_at: 지우는 중이라는 표시. R2 에서 지운 뒤에 행을 지운다(중간에 끊기면 표시가 남아 다시 지운다).
+--   · deleted_at: 지우는 중이라는 표시. KV 에서 지우는 데 성공한 파일의 행만 지운다(실패하면 표시가 남아 다시 지운다).
+--   · KV 에 있는 파일은 언제나 여기에 행이 있다. 반대로 행만 있고 파일이 없을 수는 있다(올리다 실패). 다시 올리면 채워진다.
 -- 주의: Worker 의 기록 저장(POST)이 이 테이블을 확인한다(없는 사진을 가리키는 기록을 막는 가드). 지우지 말 것.
 CREATE TABLE IF NOT EXISTS photo_files (
   id         TEXT NOT NULL,      -- 사진 번호(f_…). 기록의 photos[].id 와 같다
@@ -43,6 +45,6 @@ CREATE TABLE IF NOT EXISTS photo_files (
   bytes      INTEGER NOT NULL,   -- 파일 크기
   sha256     TEXT NOT NULL,      -- 내용 지문(16진수)
   created_at TEXT NOT NULL,      -- 올린 시각(ISO 8601, UTC)
-  deleted_at TEXT,               -- 지움 표시를 한 시각. 보통은 NULL
+  deleted_at TEXT,               -- 지움 표시를 한 시각(올리기와 겹쳤으면 뒤에 ' upload-race' 가 붙는다). 보통은 NULL
   PRIMARY KEY (id, size)
 );

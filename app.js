@@ -513,12 +513,18 @@
     photo_has_location: '촬영 위치 정보가 남아 있어 서버가 받지 않았습니다. 그 사진을 빼고 다시 저장해 주세요.',
     photo_exists: '사진 번호가 겹쳐 새 번호로 바꿨습니다. 저장을 한 번 더 눌러 주세요.',
     photo_missing: '기록에 넣은 사진 중 서버에 없는 것이 있어 저장하지 못했습니다.',
+    // 사진 저장소(무료 한도 안에서만 쓴다)가 거절했다. 올리기·지우기·받기 중 무엇이었는지는 서버가 알므로 서버가 준 말을 먼저 쓴다.
+    photo_daily_limit: '오늘 쓸 수 있는 사진 저장소의 무료 한도를 다 썼습니다. 한국 시간 오전 9시가 지난 뒤에 다시 시도해 주세요.',
+    photo_busy: '사진 저장소가 잠시 바쁩니다. 조금 뒤에 다시 시도해 주세요.',
+    photo_store_unavailable: '사진 저장소에 잠시 문제가 있습니다. 조금 뒤에 다시 시도해 주세요.',
   };
+  const PHOTO_STORE_CODES = ['photo_daily_limit', 'photo_busy', 'photo_store_unavailable'];
 
   /** wait 는 서버가 알려 준 기다릴 시간(초, 모르면 0) */
   function describeHttpError(status, payload, wait) {
     if (status === 401) return '가족 암호가 바뀌어 저장하지 못했습니다. 암호를 다시 입력한 뒤 한 번 더 눌러 주세요.';
     if (status === 403) return '이 주소에서는 저장 서버를 쓸 수 없습니다(허용되지 않은 주소).';
+    if (payload && PHOTO_STORE_CODES.includes(payload.code) && typeof payload.error === 'string' && payload.error) return payload.error;
     if (payload && PHOTO_ERRORS[payload.code]) return PHOTO_ERRORS[payload.code];
     if (status === 409) return '다른 기기에서 먼저 저장했습니다. 설정에서 새로고침한 뒤 다시 시도해 주세요.';
     if (status === 413) return '내용이 너무 깁니다. 메모를 줄여 주세요.';
@@ -864,6 +870,8 @@
   /**
    * 사진 한 장의 틀. 자리(크기는 스타일시트가 정한다)를 먼저 잡고, 화면에 보일 때 받아서 채운다.
    * 받지 못하면(인터넷이 끊겼고 보관한 것도 없음, 서버에 없음) 자리와 짧은 안내만 남는다.
+   * 받지 못한 것은 기억해 두지 않고 기록도 건드리지 않는다 — 화면을 다시 그리면 다시 받는다
+   * (다른 기기가 방금 올린 사진은 서버에서 1분쯤 뒤에 보일 수 있다).
    * eager 면 보일 때를 기다리지 않는다(크게 보기, 폼).
    */
   function photoNode(id, size, alt, extraClass, eager) {
@@ -1220,7 +1228,10 @@
     sweeping = sweeping.then(async () => {
       for (const id of gone) {
         if (!state.token) return;
-        try { await apiRequest('DELETE', photoPath(id)); dropPhotoCopy(id); } catch (err) { /* 남겨 둔다 */ }
+        try { await apiRequest('DELETE', photoPath(id)); dropPhotoCopy(id); } catch (err) {
+          // 남겨 둔다. 사진 저장소가 거절했으면(오늘 지우기 한도 등) 남은 것도 안 될 것이므로 더 보내지 않는다.
+          if (err.payload && PHOTO_STORE_CODES.includes(err.payload.code)) return;
+        }
       }
     });
   }
@@ -3784,9 +3795,14 @@
   /** "쓰이지 않는 사진 정리": 사용자가 눌렀을 때만 지운다. 어느 사진을 지울지는 서버가 고르고, 쓰이는 사진은 서버가 지우지 않는다. */
   function tidyPhotos() {
     if (state.offline) return Promise.resolve();
+    // 한 번에 다 지우지 못할 수 있다(서버는 한 번에 50장까지 지우고, 사진 저장소의 하루 지우기 한도도 있다).
+    // 남은 것은 다시 눌렀을 때 지운다 — 저절로 되풀이하지 않는다. 못 지운 것이 있으면 서버가 준 이유를 그대로 알린다.
     return askPhotoServer('POST', '/api/photos/cleanup', (info) => (info.deleted && info.deleted.photos
       ? '쓰이지 않는 사진 ' + info.deleted.photos + '장(' + fmtBytes(info.deleted.bytes) + ')을 지웠습니다.'
-      : '지운 사진이 없습니다.'));
+      : '지운 사진이 없습니다.')
+      + (info.failed && info.failed.photos
+        ? ' ' + info.failed.photos + '장은 지우지 못했습니다: ' + (info.failed.error || PHOTO_ERRORS[info.failed.code] || PHOTO_ERRORS.photo_store_unavailable)
+        : ''));
   }
 
   /** "이 기기에서 암호 지우기": 암호와 받아 둔 사본을 지우고 암호 화면으로 간다. 서버의 암호와 기록은 그대로다. */

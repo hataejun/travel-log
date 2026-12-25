@@ -1,6 +1,6 @@
 # travel-log-api
 
-여행 기록 지도 앱의 저장 API. Cloudflare Workers + D1, 사진은 R2. 의존성 0.
+여행 기록 지도 앱의 저장 API. Cloudflare Workers + D1, 사진은 Workers KV. 의존성 0.
 아이패드와 데스크톱이 같은 기록을 보도록 `data/places.json` 을 대신하는 서버다.
 **읽기와 쓰기 모두 가족 암호가 있어야 한다.** 암호는 하나이고, 아는 사람은 보기와 고치기를 모두 한다.
 
@@ -8,7 +8,7 @@
 | --- | --- |
 | `src/index.js` | Worker 본체 |
 | `schema.sql` | D1 스키마 (멱등) |
-| `wrangler.toml` | Worker·D1·R2 바인딩 설정 |
+| `wrangler.toml` | Worker·D1·KV 바인딩 설정 |
 | `seed.mjs` | `data/places.json` → D1 일회성 시딩 |
 | `client-snippet.js` | 앱을 서버에 처음 붙일 때 쓴 참고용 코드. 지금은 쓰이지 않고 가족 암호 규칙도 반영돼 있지 않다(실제 구현은 `app.js`) |
 | `.dev.vars.example` | 로컬 개발용 secret 파일 예시 |
@@ -93,19 +93,19 @@ npx wrangler@latest deploy
   (`--token` 인자로도 줄 수 있지만 셸 기록에 남는다). 서버에 이미 장소가 있으면 `--force` 없이는 덮어쓰지 않는다.
 - 암호는 이 README·`wrangler.toml`·`app.js` 어디에도 적지 않는다. 앱에서는 기기마다 1회 입력해 `localStorage` 에 둔다.
 
-### 사진 저장소 붙이기 (7단계: R2)
+### 사진 저장소 붙이기 (7단계: Workers KV)
 
-사진 파일은 R2 버킷에, 사진 목록(번호 · 크기 · 용량)은 D1 의 `photo_files` 테이블에 둔다. **순서대로** 한다 —
-`wrangler.toml` 에 R2 바인딩이 있는데 버킷이 없으면 `deploy` 가 실패한다.
+사진 파일은 Workers KV 네임스페이스에, 사진 목록(번호 · 크기 · 용량)은 D1 의 `photo_files` 테이블에 둔다.
+KV 는 결제 수단 없이 쓸 수 있고, 무료 한도를 넘으면 **과금되는 것이 아니라 그 호출이 실패**한다(아래 "무료 한도"). **순서대로** 한다 —
+`wrangler.toml` 의 `id` 가 플레이스홀더인 채로는 `deploy` 가 실패한다.
 
 ```sh
 cd worker
 
-# 1. (처음 한 번, 사람이 직접) Cloudflare 대시보드 → R2 → 구독 신청.
-#    무료 범위 안에서 쓰더라도 결제 수단을 등록해야 R2 를 쓸 수 있다. 아래 "무료 한도"의 과금 주의를 먼저 읽는다.
+# 1. KV 네임스페이스 만들기 (처음 한 번). 출력에 id 가 나온다
+npx wrangler@latest kv namespace create travel-log-photos
 
-# 2. 버킷 만들기 (이름은 wrangler.toml 의 bucket_name 과 같아야 한다)
-npx wrangler@latest r2 bucket create travel-log-photos
+# 2. wrangler.toml 의 [[kv_namespaces]] 에서 id = "REPLACE_WITH_KV_NAMESPACE_ID" 를 1번이 출력한 id 로 바꾼다
 
 # 3. 원격 D1 에 스키마 적용 — photo_files 테이블이 생긴다 (멱등. 기존 기록은 그대로다)
 npx wrangler@latest d1 execute travel-log --remote --file schema.sql
@@ -120,12 +120,14 @@ curl -s -o /dev/null -w '%{http_code}\n' https://travel-log-api.<...>.workers.de
 그다음에 앱을 올린다(상위 폴더 `README.md` 의 "GitHub Pages 배포"). 서버가 먼저다 — 앱은 `GET /api/places` 의 `photosEnabled` 가
 `true` 일 때만 사진 넣기를 보여 주므로, 새 앱이 옛 서버를 만나도 사진 칸만 안 보일 뿐 나머지는 그대로 동작한다.
 
-- **버킷의 공개 접근을 켜지 않는다.** 대시보드의 버킷 설정에서 "Public Development URL(r2.dev)" 과 "Custom Domains" 는 꺼 둔 채로 둔다.
-  켜면 주소를 아는 사람이 암호 없이 사진을 연다. 사진은 이 Worker(`/api/photos/…`, 가족 암호 필요)를 거쳐서만 나간다.
+- **KV 에는 공개 주소가 없다.** 사진은 이 Worker(`/api/photos/…`, 가족 암호 필요)를 거쳐서만 나간다. 따로 꺼 둘 설정이 없다.
 - 3번을 빠뜨리고 배포하면 사진 경로가 `503 photos_not_ready` 를 주고 `photosEnabled` 가 `false` 다(앱에 사진 칸이 안 보인다). 3번을 하면 바로 된다.
-- 사진을 끄려면 `wrangler.toml` 의 `[[r2_buckets]]` 블록을 지우고 `deploy` 한다. 사진 경로만 `503 photos_disabled` 가 되고 나머지는 그대로다.
-  버킷과 그 안의 사진은 지워지지 않는다.
-- 전체 용량 상한(8GB)을 더 낮추려면 `[vars]` 에 `PHOTO_LIMIT_BYTES = "…"`(바이트)를 넣는다. 8GB 보다 크게는 못 한다.
+- 사진을 끄려면 `wrangler.toml` 의 `[[kv_namespaces]]` 블록을 지우고 `deploy` 한다. 사진 경로만 `503 photos_disabled` 가 되고 나머지는 그대로다.
+  네임스페이스와 그 안의 사진은 지워지지 않는다. `PHOTOS` 에 KV 가 아닌 것이 묶여 있어도 `photos_disabled` 다.
+- 전체 용량 상한(900MB = 900,000,000바이트)을 더 낮추려면 `[vars]` 에 `PHOTO_LIMIT_BYTES = "…"`(바이트)를 넣는다. 900MB 보다 크게는 못 한다.
+- 이 네임스페이스는 사진 전용으로 둔다. 대시보드나 다른 도구로 직접 넣은 값은 서버가 세지 않는다(무료 1GB 는 계정 전체의 KV 를 합친 값이다).
+- **나중에 R2 로 옮기려면**: `[[kv_namespaces]]` 를 `[[r2_buckets]]` 로 바꾸고 `src/index.js` 의 KV 호출 네 군데(`put` · `get` · `delete` · `hasPhotoStore`)를 R2 것으로 바꾼 뒤,
+  `photo_files` 의 목록대로 파일을 옮긴다. D1 의 목록과 앱은 그대로 쓴다. R2 는 결제 수단 등록이 필요하고 무료 범위를 넘으면 과금된다.
 
 ### 배포 순서 (6단계: 공개 읽기 → 가족 암호)
 
@@ -161,7 +163,8 @@ npx wrangler@latest d1 execute travel-log --local --file schema.sql
 npx wrangler@latest dev --port 8787   # http://localhost:8787
 ```
 
-R2 도 로컬에서 흉내 낸다(사진 파일이 `worker/.wrangler/` 아래에 쌓인다). 버킷을 따로 만들 필요가 없다.
+KV 도 로컬에서 흉내 낸다(사진 파일이 `worker/.wrangler/` 아래에 쌓인다). 네임스페이스를 따로 만들 필요가 없고 `id` 는 플레이스홀더 그대로 된다.
+로컬에서는 KV 의 하루 한도와 "조금 늦게 보이는" 성질이 흉내 나지 않는다.
 
 ```sh
 curl http://localhost:8787/api/places                                               # 401 (암호 없음)
@@ -185,10 +188,10 @@ curl -X PUT http://localhost:8787/api/places \
 | `POST /api/places` | Bearer | 본문 = 장소 객체 1개. `If-Match` 선택 | `201`(추가) / `200`(수정) `{version, updatedAt, place}` |
 | `DELETE /api/places/:id` | Bearer | `If-Match` 선택 | `200` `{version, updatedAt, deleted}` |
 | `PUT /api/photos/:id/:size` | Bearer | 본문 = JPEG 바이트. `size` 는 `full`(3MB 까지) 또는 `thumb`(400KB 까지) | `201`(새로 올림) / `200`(같은 내용을 다시 올림) `{id, size, bytes}` |
-| `GET /api/photos/:id/:size` | Bearer | — | `200` JPEG 바이트 (`Content-Type: image/jpeg`) |
+| `GET /api/photos/:id/:size` | Bearer | — | `200` JPEG 바이트 (`Content-Type: image/jpeg`, `Content-Length`) |
 | `DELETE /api/photos/:id` | Bearer | — | `200` `{deleted, existed}` — 없는 사진이어도 성공(`existed: false`) |
 | `GET /api/photos` | Bearer | — | `200` `{photos, bytes, limitBytes, unused: {photos, bytes, olderThanDays}}` |
-| `POST /api/photos/cleanup` | Bearer | — | `200` `{deleted: {photos, bytes}, …위와 같은 요약}` |
+| `POST /api/photos/cleanup` | Bearer | — | `200` `{deleted: {photos, bytes}, failed?: {photos, code, error, retryAfter}, …위와 같은 요약}` |
 | `OPTIONS` (위 경로) | — | CORS 프리플라이트 | `204` |
 
 - 인증: `Authorization: Bearer <가족 암호>`. 값은 **앞뒤 공백 제거 → NFC → 퍼센트 인코딩**(`encodeURIComponent`)해서 보낸다.
@@ -201,13 +204,13 @@ curl -X PUT http://localhost:8787/api/places \
 - 장소 객체는 `id`(문자열 1~200자)만 검사하고 나머지 필드는 그대로 저장·반환한다. 필드 정리는 프런트의 `sanitizePlace()` 몫이다.
 - `If-Match` 는 `3`, `"3"` 둘 다 받는다. `POST`/`DELETE` 는 `If-Match` 를 보내면 검사하고, 안 보내면 무조건 적용한다(둘 다 version 은 오른다).
 - 목록 순서는 `PUT` 으로 보낸 배열 순서 그대로다. `POST` 로 새로 추가한 장소는 맨 뒤에 붙는다.
-- `GET /api/places` 응답에는 `photosEnabled`(R2 바인딩과 `photo_files` 테이블이 둘 다 있으면 `true`)가 함께 온다.
+- `GET /api/places` 응답에는 `photosEnabled`(KV 바인딩과 `photo_files` 테이블이 둘 다 있으면 `true`)가 함께 온다.
 
 사진:
 
 - **언제나 가족 암호가 필요하다.** `PUBLIC_READ="true"` 여도 사진 경로는 모든 메서드가 Bearer 를 요구한다. 인증 · CORS · 추측 제한은 기록과 같은 코드를 지난다.
 - 사진 번호는 `f_` 로 시작하는 영문 소문자 · 숫자 · `_` 8 ~ 62자(`/^f_[a-z0-9_]{6,60}$/`)만 받는다. 그 밖의 글자(`/`, `.`, `%` 등)는 `400` 이라 경로를 조작할 수 없다.
-  R2 의 키는 서버가 만든다: `photos/<번호>/full.jpg`, `photos/<번호>/thumb.jpg`.
+  KV 의 키는 서버가 만든다: `photos/<번호>/full.jpg`, `photos/<번호>/thumb.jpg`.
 - 올리기는 본문이 JPEG 로 시작하는지(매직 바이트) 보고, 촬영 위치가 든 Exif(GPS IFD)나 XMP 가 있으면 거절한다(앱이 다시 그려 올리므로 정상이라면 없다).
   보낸 `Content-Type` 은 믿지 않는다. 받을 때는 서버가 `image/jpeg`, `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`,
   `Content-Security-Policy: default-src 'none'` 을 붙인다.
@@ -217,13 +220,27 @@ curl -X PUT http://localhost:8787/api/places \
   반대쪽도 막는다: `POST /api/places` 는 새로 넣는 사진 번호가 `photo_files` 에 온전히(두 크기, 지우는 중 아님) 있는지를
   기록을 쓰는 것과 같은 batch(트랜잭션) 안에서 확인하고, 없으면 `422 photo_missing`(`missing` 에 번호 목록)으로 거절한다.
   그 기록이 이미 갖고 있던 번호는 다시 검사하지 않는다(사진이 없어진 옛 기록도 고칠 수 있게).
-- **용량 상한**: 사진 전체가 8GB 를 넘게 되는 올리기는 `507 photo_storage_full` 로 거절한다. 합계 확인과 목록에 넣기가 SQL 한 문장이라 동시에 올려도 넘지 않는다.
+- **용량 상한**: 사진 전체가 900MB 를 넘게 되는 올리기는 `507 photo_storage_full` 로 거절한다. 합계 확인과 목록에 넣기가 SQL 한 문장이라 동시에 올려도 넘지 않는다.
 - **쓰이지 않는 사진**: 저절로 지우지 않는다. `GET /api/photos` 의 `unused` 가 올린 지 7일이 넘었고 어느 기록의 `photos` 에도 없는 사진의 수와 용량이고,
-  `POST /api/photos/cleanup` 이 그것을 지운다(한 번에 100장까지. 지우기 직전에 "쓰이는가"를 다시 본다).
+  `POST /api/photos/cleanup` 이 그것을 지운다(한 번에 50장까지 = KV 지우기 100번. 지우기 직전에 "쓰이는가"를 다시 본다).
+  KV 에서 지우다 일부가 실패하면(하루 지우기 한도 등) 그래도 `200` 이고, 지운 만큼만 `deleted` 에, 못 지운 사진 수와 이유는 `failed` 에 온다.
+  하루 한도에 걸리면 그 요청에서는 더 시도하지 않는다. 못 지운 사진은 "지우는 중"으로 남아 다음 정리 때 맨 먼저 다시 지운다.
+- **"있다 / 없다"는 D1 이 정한다.** KV 는 바꾼 내용이 다른 지역에 보이기까지 1분쯤 걸릴 수 있다(없다는 답도 그동안 남는다). 그래서 덮어쓰기 금지 · 용량 · 지워도 되는지는
+  모두 D1 의 `photo_files` 로 판정하고, KV 는 파일 내용만 들고 있다. 받기(`GET`)도 목록을 먼저 본다 — 지운(지우는 중인) 사진은 KV 에 잠깐 남아 있어도 `404` 다.
+  반대로 다른 기기가 방금 올린 사진은 1분쯤 `404` 일 수 있다. 앱은 그동안 "받지 못함"만 보여 주고, 화면을 다시 그리면 다시 받는다(기록은 건드리지 않는다).
+- **KV 한도에 걸렸을 때**: KV 호출이 실패하면 `500` 이 아니라 `503` + `Retry-After` 와 아래 code 로 답한다. 오류 문구를 보고 종류를 가르지만, 모르는 문구여도 `photo_store_unavailable` 로 답한다.
+  - `photo_daily_limit` — 하루 한도(쓰기 · 지우기 각 1,000번, 읽기 10만 번)를 다 썼다. 00:00 UTC(한국 시간 오전 9시)에 풀린다. `Retry-After` 는 그때까지 남은 초.
+  - `photo_busy` — 같은 키를 1초에 두 번 이상 썼다(같은 사진을 곧바로 다시 올림). 조금 뒤에 다시 보내면 된다.
+  - `photo_store_unavailable` — 그 밖의 KV 오류. 다시 보내도 안전하다(올리기는 같은 내용이면 `200`, 지우기는 몇 번을 보내도 같다).
+  앱은 이 code 를 받으면 저절로 다시 보내지 않는다: 올리기는 폼에 이유를 보여 주고 멈추고, 저장 뒤의 사진 지우기는 남은 것을 더 보내지 않는다.
 - 남는 위험(작게 만들었지만 0 은 아니다):
   - `PUT /api/places`(전체 교체)는 사진 번호를 검사하지 않는다. 앱은 `PUT` 을 쓰지 않는다. `seed.mjs` 같은 도구로 전체를 바꿀 때는 사진이 있는 기록에 주의한다.
-  - 사진을 R2 에서 지우다 Worker 가 죽으면 목록(`photo_files`)에 "지우는 중" 행이 남을 수 있다. 그 번호는 다시 지우기를 보내면 마저 지워지고, 기록 저장에는 쓰이지 않는다.
-  - R2 에 올리다 죽으면 목록에는 있고 파일은 없는 행이 남을 수 있다(용량만 차지한 것으로 계산된다). 같은 내용을 다시 올리면 채워지고, 아니면 7일 뒤 정리 대상이 된다.
+  - 올리다 KV 가 실패하면(또는 Worker 가 죽으면) 목록에는 있고 파일은 없는 행이 남을 수 있다(용량만 차지한 것으로 계산된다). 실패로 보였지만 실제로는 들어갔을 수도 있어서 행을 지우지 않는다.
+    같은 내용을 다시 올리면 채워지고, 아니면 7일 뒤 정리 대상이 된다. 그 사진을 받으면 `404` 다. 반대(파일은 있는데 목록에 없음)는 생기지 않게 했다.
+  - 사진 1장은 KV 지우기 2번이다. 하나만 성공하면 성공한 파일의 행만 지우고, 나머지는 "지우는 중" 행으로 남는다(응답은 `503`).
+    그 번호는 받을 수도, 다시 올릴 수도, 기록에 넣을 수도 없고, 다시 지우기를 보내거나 정리하면 마저 지워진다.
+  - 올리기와 같은 번호의 지우기가 겹치면: 올리기는 KV 에 넣은 뒤 목록을 다시 보고, 그 사이 지워졌으면 "지우는 중" 행을 남기고 `409 photo_exists` 로 답한다(앱은 새 번호로 다시 올린다).
+    남은 파일은 다음 정리가 치운다.
 
 에러는 모두 `{"error": "<사람이 읽을 문구>", "code": "<기계용 코드>"}` 형태다.
 
@@ -233,10 +250,10 @@ curl -X PUT http://localhost:8787/api/places \
 | 400 | `invalid_photo_id` / `invalid_photo_size` / `photo_has_location` | 사진 번호나 크기 이름이 틀림 / 사진 파일에 촬영 위치가 들어 있음 |
 | 401 | `unauthorized` | `Authorization: Bearer` 가 없거나 가족 암호가 맞지 않음(읽기 포함) |
 | 403 | `origin_not_allowed` | `Origin` 헤더가 `ALLOWED_ORIGINS` 에 없음 (프리플라이트 포함) |
-| 404 | `not_found` / `place_not_found` / `photo_not_found` | 없는 경로 / 삭제할 id 없음 / 받으려는 사진이 없음 |
+| 404 | `not_found` / `place_not_found` / `photo_not_found` | 없는 경로 / 삭제할 id 없음 / 받으려는 사진이 없음(방금 올린 사진이 아직 안 보이는 경우 포함) |
 | 405 | `method_not_allowed` | 경로는 맞지만 메서드가 다름 (`Allow` 헤더 참고) |
 | 409 | `version_conflict` | `If-Match` 가 현재 version 과 다름. 본문 `current` 에 서버의 최신 문서가 들어 있다 |
-| 409 | `photo_exists` / `photo_in_use` | 그 번호에 다른 내용의 사진이 이미 있음 / 기록이 쓰고 있는 사진을 지우려 함 |
+| 409 | `photo_exists` / `photo_in_use` | 그 번호에 다른 내용의 사진이 이미 있음(지우는 중인 번호 포함) / 기록이 쓰고 있는 사진을 지우려 함 |
 | 413 | `place_too_large` / `too_many_places` / `body_too_large` / `photo_too_large` | 장소 1개 16KB, 전체 5000개, 본문 8MB, 사진 파일(큰 것 3MB · 작은 것 400KB) 초과 |
 | 415 | `not_jpeg` | 사진 본문이 JPEG 가 아님(빈 본문 포함) |
 | 422 | `photo_missing` | 기록에 새로 넣은 사진이 서버에 없음(`missing` 에 번호 목록). 버전 충돌(409)이 함께면 409 가 먼저다 |
@@ -244,8 +261,11 @@ curl -X PUT http://localhost:8787/api/places \
 | 429 | `too_many_attempts` | 한 주소에서 틀린 암호가 60초에 10번을 넘음. `Retry-After`(초) 뒤에 다시. 막힌 동안에는 맞는 암호도 거절 |
 | 500 | `internal_error` | 서버 내부 오류 (상세는 `npx wrangler@latest tail` 로그에만 남는다) |
 | 503 | `not_configured` | `WRITE_TOKEN` secret 미설정 — 이 상태에서는 읽기와 쓰기를 전부 거부한다 |
-| 503 | `photos_disabled` / `photos_not_ready` | R2 바인딩이 없음 / `photo_files` 테이블이 없음(`schema.sql` 을 적용한다). 사진 경로만 해당 |
-| 507 | `photo_storage_full` | 사진 전체 용량 상한(8GB)을 넘게 됨 |
+| 503 | `photos_disabled` / `photos_not_ready` | KV 바인딩이 없음 / `photo_files` 테이블이 없음(`schema.sql` 을 적용한다). 사진 경로만 해당 |
+| 503 | `photo_daily_limit` | KV 의 하루 무료 한도(올리기 · 지우기 · 받기)를 다 씀. `Retry-After` = 한국 시간 오전 9시까지 남은 초. 요금은 나오지 않는다 |
+| 503 | `photo_busy` | 같은 사진 파일을 1초 안에 다시 씀. `Retry-After`(초) 뒤에 다시 |
+| 503 | `photo_store_unavailable` | 그 밖의 KV 오류. 잠시 뒤 다시 보내면 된다 |
+| 507 | `photo_storage_full` | 사진 전체 용량 상한(900MB)을 넘게 됨 |
 
 ### 동시 수정(409)이 동작하는 방식
 
@@ -265,24 +285,26 @@ Cloudflare 무료 플랜(작성 시점 기준 — 수치는 바뀔 수 있으니
 | D1 행 쓰기 | 하루 10만 행 | `POST`/`DELETE` 는 3행 안팎. 500곳 전체 `PUT` 은 약 1000행(삭제+삽입) → 하루 100번 |
 | 요청 1건당 D1 쿼리 수 | 50개 | 최대 6개 안팎 (`PUT` 은 목록을 `json_each` 로 한 문장에 넣어 장소 수와 무관) |
 
-사진(R2). **D1 · Workers 와 달리 R2 는 무료 범위를 넘으면 그만큼 과금된다**(결제 수단을 등록해야 쓸 수 있다):
+사진(Workers KV). **KV 도 무료 플랜에서는 한도를 넘으면 과금되지 않고 그 종류의 호출이 실패한다**(결제 수단을 등록하지 않는다). 한도는 계정 전체의 KV 를 합친 값이다:
 
-| 항목 | 무료 범위(매달) | 이 앱 |
+| 항목 | 무료 한도 | 이 앱 |
 | --- | --- | --- |
-| R2 저장 용량 | 10GB | 서버가 사진 전체를 **8GB** 에서 막는다. 사진 1장(두 크기) ≈ 0.3 ~ 0.6MB 라 1만 장이 넘게 들어간다 |
-| R2 쓰기 계열(Class A) | 100만 건 | 사진 1장 올리기 = 2건 |
-| R2 읽기 계열(Class B) | 1,000만 건 | 사진 1개 보기 = 1건. 앱이 받은 사진을 기기에 보관하므로 같은 사진을 되풀이해 받지 않는다 |
-| R2 내보내기(egress) · 지우기 | 무료 | — |
-| 요청 1건당 하위 요청(R2 · D1 호출) | 50개 | 올리기 4개 안팎, 정리는 100장을 R2 호출 1번으로 지운다 |
+| KV 저장 용량 | 1GB | 서버가 사진 전체를 **900MB** 에서 막는다(`507`). 사진 1장(두 크기) ≈ 0.3 ~ 0.6MB 라 약 1,500 ~ 3,000장 |
+| KV 쓰기(서로 다른 키) | 하루 1,000번 | 사진 1장 올리기 = 2번 → 하루 약 500장. 넘으면 `503 photo_daily_limit` |
+| KV 쓰기(같은 키) | 1초에 1번 | 같은 사진 파일을 곧바로 다시 올릴 때만 걸린다 → `503 photo_busy` |
+| KV 지우기 | 하루 1,000번 | 사진 1장 지우기 = 2번 → 하루 약 500장. 정리는 한 번에 50장(100번)까지 |
+| KV 읽기 | 하루 100,000번 | 사진 1개 보기 = 1번. 앱이 받은 사진을 기기에 보관하므로 같은 사진을 되풀이해 받지 않는다 |
+| KV 값 1개 크기 | 25MiB | 큰 사진 3MB, 작은 사진 400KB 까지만 받는다 |
+| 요청 1건당 KV 호출 | 1,000번 | 올리기 1번, 받기 1번, 사진 1장 지우기 2번, 정리 100번까지 |
 
-- 8GB 상한은 **이 Worker 를 거친 올리기만** 센다(`photo_files` 의 합계). 대시보드나 다른 도구로 버킷에 직접 넣은 파일은 세지 않으니 넣지 않는다.
-- 가족 암호를 아는 사람만 올릴 수 있고 올리기 1건은 3MB 까지이므로, 암호가 새지 않는 한 요청 수로 과금 구간에 닿기는 어렵다.
-  걱정되면 대시보드의 **Billing → Notifications** 에서 사용량 알림을 켜 둔다.
-- 저장 용량 요금과 무료 범위는 바뀔 수 있다. 실제 값은 Cloudflare 의 R2 요금 문서와 대시보드에서 확인한다.
+- 하루 한도는 00:00 UTC(한국 시간 오전 9시)에 풀린다. 그때까지 그 종류의 호출만 실패하고(예: 올리기만 안 되고 보기는 된다) 기록 저장은 그대로 된다.
+- 900MB 상한은 **이 Worker 를 거친 올리기만** 센다(`photo_files` 의 합계). 대시보드나 다른 도구로 네임스페이스에 직접 넣은 값은 세지 않으니 넣지 않는다.
+- 가족 암호가 새어 누가 사진을 마구 올려도 요금은 나오지 않는다. 900MB 가 차거나 그날 올리기 한도가 끝날 뿐이다(그동안 가족도 사진을 못 올린다).
+- 한도 수치는 바뀔 수 있다. 실제 값은 Cloudflare 의 KV 한도 문서와 대시보드에서 확인한다. **Workers Paid 플랜으로 올리면 KV 도 쓴 만큼 과금되므로**, 무료 플랜을 유지한다.
 
 개인용 앱이라 페이지를 열 때 `GET` 1번, 고칠 때 쓰기 1번이 전부다. 가장 먼저 닿을 수 있는 한도는 "행 쓰기"인데,
 장소가 수백 곳으로 늘어난 뒤에도 매번 전체 `PUT` 을 한다면 그때 `POST`/`DELETE`(장소 1개 단위)로 바꾸면 된다.
-Workers · D1 은 한도를 넘으면 과금되는 것이 아니라 그날 요청이 실패(자정 UTC 에 초기화)할 뿐이다. R2 는 위에 적은 대로 다르다.
+Workers · D1 · KV 모두 한도를 넘으면 과금되는 것이 아니라 그날 요청이 실패(자정 UTC 에 초기화)할 뿐이다.
 
 ## (e) 읽기 공개 여부 (`PUBLIC_READ`)
 
